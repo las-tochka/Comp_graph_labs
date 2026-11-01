@@ -26,6 +26,7 @@ constexpr float MINOR_RADIUS = 0.38f;
 struct Vertex {
     float position[3];
     float color[3];
+    float normal[3];
 };
 struct ObjectData {
     float mvp[16];
@@ -182,7 +183,6 @@ bool createTorus() {
     vertices_dynamic.reserve(MAJOR_SEGMENTS * MINOR_SEGMENTS * 6);
     vertices_static.reserve(MAJOR_SEGMENTS * MINOR_SEGMENTS * 6);
 
-    // Лямбда для генерации вершин с переданными параметрами цвета
     auto makeVertex = [](float u, float v, float* c_center, float* c_edge, int mode) {
         const float cu = std::cos(u), su = std::sin(u);
         const float cv = std::cos(v), sv = std::sin(v);
@@ -191,7 +191,17 @@ bool createTorus() {
         out.position[1] = MINOR_RADIUS * sv;
         out.position[2] = (MAJOR_RADIUS + MINOR_RADIUS * cv) * su;
         
-        // Вычисление процедурного цвета
+        {
+            float nx = cv * cu;
+            float ny = sv;
+            float nz = cv * su;
+            const float len = std::sqrt(nx*nx + ny*ny + nz*nz);
+            if (len > 1e-6f) { nx /= len; ny /= len; nz /= len; }
+            out.normal[0] = nx;
+            out.normal[1] = ny;
+            out.normal[2] = nz;
+        }
+
         const float maxR = MAJOR_RADIUS + MINOR_RADIUS;
         float nx = (out.position[0] / maxR + 1.0f) * 0.5f;
         float ny = (out.position[1] / MINOR_RADIUS + 1.0f) * 0.5f;
@@ -252,13 +262,11 @@ bool createTorus() {
         vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo, &vertex_buffer_static, &vertex_allocation_static, nullptr);
     }
 
-    // Заполняем первый буфер
     void* mapped = nullptr;
     vmaMapMemory(ctx.allocator, vertex_allocation, &mapped);
     std::memcpy(mapped, vertices_dynamic.data(), vertices_dynamic.size() * sizeof(Vertex));
     vmaUnmapMemory(ctx.allocator, vertex_allocation);
 
-    // Заполняем второй буфер
     vmaMapMemory(ctx.allocator, vertex_allocation_static, &mapped);
     std::memcpy(mapped, vertices_static.data(), vertices_static.size() * sizeof(Vertex));
     vmaUnmapMemory(ctx.allocator, vertex_allocation_static);
@@ -367,13 +375,14 @@ bool createPipeline() {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fragment_shader; stages[1].pName = "main";
 
     VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attributes[2] = {
+    VkVertexInputAttributeDescription attributes[3] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, position))},
-        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, color))}
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, color))},
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))}   // NEW
     };
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1; vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = 2; vertexInput.pVertexAttributeDescriptions = attributes;
+    vertexInput.vertexAttributeDescriptionCount = 3; vertexInput.pVertexAttributeDescriptions = attributes;
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
