@@ -20,7 +20,7 @@ layout(set = 1, binding = 0) uniform ObjectData {
     mat4 model;
     mat4 normalMatrix;
     vec4 albedo;
-    vec4 specColor;   // .w = shininess
+    vec4 specColor;
 } obj;
 
 void main() {

@@ -12,13 +12,13 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 dirLightDir;
     vec4 dirLightColor;
     ivec4 pointLightCountPacked;
-    ivec4 spotLightCountPacked;   // NEW
+    ivec4 spotLightCountPacked;
 } scene;
 
 struct PointLight {
-    vec4 position;     // xyz + w unused
-    vec4 color;        // rgb + intensity в .w
-    vec4 attenuation;  // constant, linear, quadratic, w unused
+    vec4 position;
+    vec4 color;
+    vec4 attenuation;
 };
 layout(set = 0, binding = 1) readonly buffer PointLights {
     PointLight lights[];
@@ -26,10 +26,10 @@ layout(set = 0, binding = 1) readonly buffer PointLights {
 
 struct SpotLight {
     vec4 position;
-    vec4 direction;    // xyz = куда светит (нормализовано)
-    vec4 color;        // rgb + intensity
-    vec4 attenuation;  // c, l, q
-    vec4 angles;       // innerCos, outerCos
+    vec4 direction;
+    vec4 color;
+    vec4 attenuation;
+    vec4 angles;
 };
 layout(set = 0, binding = 2) readonly buffer SpotLights {
     SpotLight lights[];
@@ -39,7 +39,7 @@ layout(set = 1, binding = 0) uniform ObjectData {
     mat4 model;
     mat4 normalMatrix;
     vec4 albedo;
-    vec4 specColor;       // rgb + shininess в .w
+    vec4 specColor;
 } obj;
 
 vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
@@ -58,10 +58,8 @@ void main() {
     vec3 N = normalize(vWorldNormal);
     vec3 V = normalize(scene.cameraPos.xyz - vWorldPos);
 
-    // Ambient
     vec3 color = scene.ambient.rgb * obj.albedo.rgb * vColor;
 
-    // Directional: dirLightDir = "куда светит", поэтому L = -dir
     vec3 L = normalize(-scene.dirLightDir.xyz);
     vec3 lightColor = scene.dirLightColor.rgb * scene.dirLightColor.a;
     color += blinnPhong(N, V, L, lightColor,
@@ -82,7 +80,6 @@ void main() {
         float dist   = length(toLight);
         vec3 L       = toLight / max(dist, 1e-4);
 
-        // Затухание по закону обратных квадратов (плюс c/l для настройки)
         float atten = 1.0 / max(c + l * dist + q * dist * dist, 1e-4);
 
         vec3 radiance = lightCol * lightInt * atten;
@@ -107,21 +104,12 @@ void main() {
         float dist   = length(toLight);
         vec3 L       = toLight / max(dist, 1e-4);
 
-        // cos угла между направлением прожектора и направлением НА фрагмент:
-        // spotDir — куда светит, -L — от фрагмента к источнику (или L — от фрагмента к источнику).
-        // Нам нужен угол между направлением света и вектором ОТ источника К фрагменту.
-        // Вектор от источника к фрагменту = -L (в нормализованном виде).
         float cosTheta = dot(spotDir, -L);
 
-        // Мягкий край: smoothstep(outer, inner, cosTheta)
-        // При cosTheta >= innerCos → 1 (полная яркость)
-        // При innerCos > cosTheta > outerCos → плавный спад
-        // При cosTheta <= outerCos → 0
         float spotFactor = smoothstep(outerCos, innerCos, cosTheta);
 
         if (spotFactor <= 0.0) continue;
 
-        // Затухание 1/d²
         float atten = 1.0 / max(c + l * dist + q * dist * dist, 1e-4);
 
         vec3 radiance = spotCol * spotInt * atten * spotFactor;

@@ -1,12 +1,12 @@
 #version 450
 layout(location = 0) in vec3 inPosition;
-layout(location = 1) in vec3 inColor;   // у куба/конуса цвет из VBO, но мы его игнорируем — используем push-constant
+layout(location = 1) in vec3 inColor;
 
 layout(location = 0) out vec3 vColor;
 
 layout(push_constant) uniform PushConstants {
-    mat4 mvp;      // view * proj * model (или просто view*proj*model)
-    vec4 color;    // цвет gizmo
+    mat4 mvp;
+    vec4 color;
 } pc;
 
 void main() {
