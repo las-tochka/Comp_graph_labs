@@ -147,6 +147,22 @@ float proc_color_edge[3]   = {1.00f, 1.00f, 1.00f};
 int proc_color_mode = 0;
 bool vertex_colors_dirty = false;
 
+
+// --- Gizmo visualization ---
+VkPipeline gizmo_pipeline = VK_NULL_HANDLE;
+VkPipelineLayout gizmo_pipeline_layout = VK_NULL_HANDLE;
+VkShaderModule gizmo_vertex_shader = VK_NULL_HANDLE;
+VkShaderModule gizmo_fragment_shader = VK_NULL_HANDLE;
+
+VkBuffer cube_vertex_buffer = VK_NULL_HANDLE;   // для point light
+VmaAllocation cube_vertex_allocation = VK_NULL_HANDLE;
+VkBuffer cone_vertex_buffer = VK_NULL_HANDLE;   // для spot light (линии)
+VmaAllocation cone_vertex_allocation = VK_NULL_HANDLE;
+uint32_t cube_vertex_count = 0;
+uint32_t cone_vertex_count = 0;
+
+bool show_light_gizmos = true;   // глобальный переключатель
+
 using Mat4 = std::array<float, 16>;
 Mat4 identity() {
     Mat4 m{};
@@ -299,6 +315,119 @@ VkShaderModule createShader(const char* path) {
     if (vkCreateShaderModule(graphics::internal::context.device, &ci, nullptr, &module) != VK_SUCCESS)
         return VK_NULL_HANDLE;
     return module;
+}
+
+bool createCubeGeometry() {
+    auto& ctx = graphics::internal::context;
+    // 36 вершин (6 граней × 2 треугольника × 3 вершины), без индексов
+    const float s = 0.5f;   // half-size
+    Vertex verts[36];
+    auto setV = [&](int idx, float x, float y, float z) {
+        verts[idx] = Vertex{};
+        verts[idx].position[0] = x;
+        verts[idx].position[1] = y;
+        verts[idx].position[2] = z;
+        // color/normal не используются gizmo-шейдером, но заполним корректно
+        verts[idx].color[0] = 1.0f;
+        verts[idx].color[1] = 1.0f;
+        verts[idx].color[2] = 1.0f;
+    };
+    // 6 граней, каждая — 2 треугольника
+    // +X
+    setV(0,  s, -s, -s); setV(1,  s,  s, -s); setV(2,  s,  s,  s);
+    setV(3,  s, -s, -s); setV(4,  s,  s,  s); setV(5,  s, -s,  s);
+    // -X
+    setV(6, -s, -s,  s); setV(7, -s,  s,  s); setV(8, -s,  s, -s);
+    setV(9, -s, -s,  s); setV(10,-s,  s, -s); setV(11,-s, -s, -s);
+    // +Y
+    setV(12,-s,  s, -s); setV(13, s,  s, -s); setV(14, s,  s,  s);
+    setV(15,-s,  s, -s); setV(16, s,  s,  s); setV(17,-s,  s,  s);
+    // -Y
+    setV(18,-s, -s,  s); setV(19, s, -s,  s); setV(20, s, -s, -s);
+    setV(21,-s, -s,  s); setV(22, s, -s, -s); setV(23,-s, -s, -s);
+    // +Z
+    setV(24,-s, -s,  s); setV(25, s, -s,  s); setV(26, s,  s,  s);
+    setV(27,-s, -s,  s); setV(28, s,  s,  s); setV(29,-s,  s,  s);
+    // -Z
+    setV(30, s, -s, -s); setV(31,-s, -s, -s); setV(32,-s,  s, -s);
+    setV(33, s, -s, -s); setV(34,-s,  s, -s); setV(35, s,  s, -s);
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = sizeof(verts);
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    if (vmaCreateBuffer(ctx.allocator, &bi, &ai, &cube_vertex_buffer,
+                        &cube_vertex_allocation, nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create cube vertex buffer\n";
+        return false;
+    }
+    void* mapped = nullptr;
+    vmaMapMemory(ctx.allocator, cube_vertex_allocation, &mapped);
+    std::memcpy(mapped, verts, sizeof(verts));
+    vmaUnmapMemory(ctx.allocator, cube_vertex_allocation);
+    cube_vertex_count = 36;
+    return true;
+}
+
+bool createConeGeometry() {
+    auto& ctx = graphics::internal::context;
+    // Конус: вершина в (0,0,0), основание на расстоянии L по направлению -Z (в локальных коорд.)
+    // Потом в render() повернём model-матрицей так, чтобы конус смотрел по direction spot light.
+    // Для простоты: основание на плоскости z = -length, радиус r = length * tan(outerAngle).
+    // Но у нас углы разные, поэтому нарисуем "единичный" конус (length=1, radius=1) и масштабируем в render.
+    constexpr int SEGMENTS = 16;
+    constexpr float LEN = 1.0f;
+    // радиус = tan(outerAngle) * LEN; передадим в render через scale (x,z = radius, y = LEN)
+    // Здесь рисуем конус: вершина (0,0,0) → (0,-1,-1) ... используем -Y как ось конуса (как в spot light direction по умолчанию)
+
+    std::vector<Vertex> verts;
+    // Линии: от вершины к точкам основания
+    for (int i = 0; i < SEGMENTS; ++i) {
+        float a0 = 2.0f * PI * i / SEGMENTS;
+        float a1 = 2.0f * PI * (i + 1) / SEGMENTS;
+
+        // Вершина конуса
+        Vertex apex{}; apex.position[0]=0; apex.position[1]=0; apex.position[2]=0;
+        apex.color[0]=apex.color[1]=apex.color[2]=1.0f;
+
+        // Точка основания на окружности (плоскость XZ, y = -LEN)
+        Vertex base0{};
+        base0.position[0] = std::cos(a0);
+        base0.position[1] = -LEN;
+        base0.position[2] = std::sin(a0);
+        base0.color[0]=base0.color[1]=base0.color[2]=1.0f;
+
+        Vertex base1{};
+        base1.position[0] = std::cos(a1);
+        base1.position[1] = -LEN;
+        base1.position[2] = std::sin(a1);
+        base1.color[0]=base1.color[1]=base1.color[2]=1.0f;
+
+        // Ребро: apex → base0
+        verts.push_back(apex); verts.push_back(base0);
+        // Ребро: base0 → base1 (окружность основания)
+        verts.push_back(base0); verts.push_back(base1);
+    }
+
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = verts.size() * sizeof(Vertex);
+    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
+    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo ai{};
+    ai.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    if (vmaCreateBuffer(ctx.allocator, &bi, &ai, &cone_vertex_buffer,
+                        &cone_vertex_allocation, nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create cone vertex buffer\n";
+        return false;
+    }
+    void* mapped = nullptr;
+    vmaMapMemory(ctx.allocator, cone_vertex_allocation, &mapped);
+    std::memcpy(mapped, verts.data(), bi.size);
+    vmaUnmapMemory(ctx.allocator, cone_vertex_allocation);
+    cone_vertex_count = static_cast<uint32_t>(verts.size());
+    return true;
 }
 
 std::array<float, 3> computeVertexColor(const Vertex& v) {
@@ -631,6 +760,90 @@ bool createModelDescriptors() {
     return true;
 }
 
+bool createGizmoPipeline() {
+    auto& ctx = graphics::internal::context;
+    gizmo_vertex_shader   = createShader("shaders/gizmo.vert.spv");
+    gizmo_fragment_shader = createShader("shaders/gizmo.frag.spv");
+    if (!gizmo_vertex_shader || !gizmo_fragment_shader) {
+        std::cerr << "Failed to load gizmo shaders\n";
+        return false;
+    }
+
+    // Push constants: mvp (64) + color (16) = 80 байт
+    VkPushConstantRange pushRange{};
+    pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
+    pushRange.offset = 0;
+    pushRange.size = sizeof(float) * 16 + sizeof(float) * 4;   // 80
+
+    VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layoutInfo.setLayoutCount = 0;   // gizmo не использует дескрипторы
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
+    if (vkCreatePipelineLayout(ctx.device, &layoutInfo, nullptr, &gizmo_pipeline_layout) != VK_SUCCESS) {
+        std::cerr << "Failed to create gizmo pipeline layout\n";
+        return false;
+    }
+
+    VkPipelineShaderStageCreateInfo stages[2]{};
+    stages[0] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stages[0].stage = VK_SHADER_STAGE_VERTEX_BIT;   stages[0].module = gizmo_vertex_shader;   stages[0].pName = "main";
+    stages[1] = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = gizmo_fragment_shader; stages[1].pName = "main";
+
+    VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
+    VkVertexInputAttributeDescription attributes[3] = {
+        {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, position))},
+        {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, color))},
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))},
+    };
+    VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
+    vertexInput.vertexBindingDescriptionCount = 1; vertexInput.pVertexBindingDescriptions = &binding;
+    vertexInput.vertexAttributeDescriptionCount = 3; vertexInput.pVertexAttributeDescriptions = attributes;
+
+    VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;   // и для куба (line), и для конуса (line) — единый топология
+    // Хотите куб «сплошным»? Тогда нужно 2 pipeline (TRIANGLE_LIST и LINE_LIST). Для простоты — LINE_LIST для обоих.
+
+    VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
+    viewport.viewportCount = 1; viewport.scissorCount = 1;
+
+    VkDynamicState dynStates[] = {VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR};
+    VkPipelineDynamicStateCreateInfo dynamic{VK_STRUCTURE_TYPE_PIPELINE_DYNAMIC_STATE_CREATE_INFO};
+    dynamic.dynamicStateCount = 2; dynamic.pDynamicStates = dynStates;
+
+    VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
+    raster.polygonMode = VK_POLYGON_MODE_FILL;   // не LINE — топология уже LINE_LIST
+    raster.cullMode = VK_CULL_MODE_NONE;
+    raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
+    raster.lineWidth = 2.0f;   // толщина линий — заметнее
+
+    VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
+    ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
+
+    VkPipelineDepthStencilStateCreateInfo depth{VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO};
+    depth.depthTestEnable = VK_TRUE; depth.depthWriteEnable = VK_TRUE;
+    depth.depthCompareOp = VK_COMPARE_OP_LESS;
+
+    VkPipelineColorBlendAttachmentState blendAtt{};
+    blendAtt.colorWriteMask = VK_COLOR_COMPONENT_R_BIT | VK_COLOR_COMPONENT_G_BIT | VK_COLOR_COMPONENT_B_BIT | VK_COLOR_COMPONENT_A_BIT;
+    VkPipelineColorBlendStateCreateInfo blend{VK_STRUCTURE_TYPE_PIPELINE_COLOR_BLEND_STATE_CREATE_INFO};
+    blend.attachmentCount = 1; blend.pAttachments = &blendAtt;
+
+    VkGraphicsPipelineCreateInfo pi{VK_STRUCTURE_TYPE_GRAPHICS_PIPELINE_CREATE_INFO};
+    pi.stageCount = 2; pi.pStages = stages;
+    pi.pVertexInputState = &vertexInput; pi.pInputAssemblyState = &assembly;
+    pi.pViewportState = &viewport; pi.pRasterizationState = &raster;
+    pi.pMultisampleState = &ms; pi.pDepthStencilState = &depth;
+    pi.pColorBlendState = &blend; pi.pDynamicState = &dynamic;
+    pi.layout = gizmo_pipeline_layout; pi.renderPass = ctx.render_pass; pi.subpass = 0;
+
+    if (vkCreateGraphicsPipelines(ctx.device, VK_NULL_HANDLE, 1, &pi, nullptr, &gizmo_pipeline) != VK_SUCCESS) {
+        std::cerr << "Failed to create gizmo graphics pipeline\n";
+        return false;
+    }
+    return true;
+}
+
 bool createPipeline() {
     auto& ctx = graphics::internal::context;
     vertex_shader = createShader("shaders/torus.vert.spv");
@@ -701,6 +914,9 @@ bool initialize() {
         std::cerr << "Failed to create graphics pipeline. Check shaders and glslc.\n";
         shutdown(); return false;
     }
+    if (!createCubeGeometry()) { shutdown(); return false; }
+    if (!createConeGeometry()) { shutdown(); return false; }
+    if (!createGizmoPipeline()) { shutdown(); return false; }
     if (!setupDefaultScene()) {
         std::cerr << "Failed to create default scene. Check pointlight.\n";
         shutdown(); return false;
@@ -724,6 +940,12 @@ void shutdown() {
     if (vertex_buffer) vmaDestroyBuffer(ctx.allocator, vertex_buffer, vertex_allocation);
     if (point_lights_buffer) vmaDestroyBuffer(ctx.allocator, point_lights_buffer, point_lights_allocation);
     if (spot_lights_buffer) vmaDestroyBuffer(ctx.allocator, spot_lights_buffer, spot_lights_allocation);
+    if (gizmo_pipeline) vkDestroyPipeline(ctx.device, gizmo_pipeline, nullptr);
+    if (gizmo_pipeline_layout) vkDestroyPipelineLayout(ctx.device, gizmo_pipeline_layout, nullptr);
+    if (gizmo_vertex_shader) vkDestroyShaderModule(ctx.device, gizmo_vertex_shader, nullptr);
+    if (gizmo_fragment_shader) vkDestroyShaderModule(ctx.device, gizmo_fragment_shader, nullptr);
+    if (cube_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cube_vertex_buffer, cube_vertex_allocation);
+    if (cone_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cone_vertex_buffer, cone_vertex_allocation);
 }
 
 void update(double time) {
@@ -881,7 +1103,6 @@ void update(double time) {
                 ImGui::ColorEdit3 ("Color##pl",     point_lights[i].color);
                 ImGui::SliderFloat("Intensity##pl", &point_lights[i].color[3], 0.0f, 10.0f);
                 ImGui::SliderFloat("Constant##pl",  &point_lights[i].attenuation[0], 0.001f, 2.0f);
-                ImGui::SliderFloat("Linear##pl",    &point_lights[i].attenuation[1], 0.0f, 1.0f);
                 ImGui::SliderFloat("Quadratic##pl", &point_lights[i].attenuation[2], 0.0f, 2.0f);
                 bool doRemove = ImGui::Button("Remove##pl");
                 ImGui::TreePop();               // ← TreePop ВСЕГДА внутри if(TreeNode)
@@ -949,27 +1170,39 @@ void update(double time) {
                 }
             }
             ImGui::ColorEdit3 ("Color##sl",     spot_lights[i].color);
-            ImGui::SliderFloat("Intensity##sl", &spot_lights[i].color[3], 0.0f, 10.0f);
+            ImGui::SliderFloat("Intensity##sl", &spot_lights[i].color[3], 0.0f, 20.0f);
 
-            // Углы: показываем в градусах (acos от косинуса), меняем — пересчитываем cos
             constexpr float RAD2DEG = 180.0f / PI;
             constexpr float DEG2RAD = PI / 180.0f;
-            float innerDeg = std::acos(std::clamp(spot_lights[i].angles[0], -1.0f, 1.0f)) * RAD2DEG;
             float outerDeg = std::acos(std::clamp(spot_lights[i].angles[1], -1.0f, 1.0f)) * RAD2DEG;
-            if (ImGui::SliderFloat("Inner angle (deg)##sl", &innerDeg, 1.0f, 89.0f)) {
-                spot_lights[i].angles[0] = std::cos(innerDeg * DEG2RAD);
-            }
+            float innerDeg = std::acos(std::clamp(spot_lights[i].angles[0], -1.0f, 1.0f)) * RAD2DEG;
+
+            // 2. Слайдер для Внешнего угла (задаёт общий размер пятна)
             if (ImGui::SliderFloat("Outer angle (deg)##sl", &outerDeg, 1.0f, 89.0f)) {
                 spot_lights[i].angles[1] = std::cos(outerDeg * DEG2RAD);
             }
-            // гарантия: outer > inner
-            if (outerDeg <= innerDeg) {
-                outerDeg = innerDeg + 1.0f;
-                spot_lights[i].angles[1] = std::cos(outerDeg * DEG2RAD);
+
+            // 3. Вычисляем текущий процент мягкости (0% = резкий край, 100% = очень мягкий)
+            float softnessPct = 0.0f;
+            if (outerDeg > 0.01f) {
+                softnessPct = (1.0f - (innerDeg / outerDeg)) * 100.0f;
+            }
+            // Ограничиваем на случай мелких погрешностей float
+            softnessPct = std::clamp(softnessPct, 0.0f, 100.0f);
+
+            // 4. Слайдер для Мягкости (задаёт внутренний угол как процент от внешнего)
+            if (ImGui::SliderFloat("Edge Softness (%%)##sl", &softnessPct, 0.0f, 100.0f, "%.0f%%")) {
+                // innerDeg = outerDeg * (1 - softness/100)
+                innerDeg = outerDeg * (1.0f - softnessPct / 100.0f);
+                // Чтобы край не был совсем резким (чтобы smoothstep не сломался),
+                // оставляем зазор хотя бы в 0.1 градуса
+                if (innerDeg >= outerDeg) {
+                    innerDeg = outerDeg - 0.1f;
+                }
+                spot_lights[i].angles[0] = std::cos(innerDeg * DEG2RAD);
             }
 
             ImGui::SliderFloat("Constant##sl",  &spot_lights[i].attenuation[0], 0.001f, 2.0f);
-            ImGui::SliderFloat("Linear##sl",    &spot_lights[i].attenuation[1], 0.0f, 1.0f);
             ImGui::SliderFloat("Quadratic##sl", &spot_lights[i].attenuation[2], 0.0f, 2.0f);
 
             // --- ЛОГИКА УДАЛЕНИЯ КАК У POINT LIGHTS ---
@@ -984,6 +1217,8 @@ void update(double time) {
         }
         ImGui::PopID();                     // ← PopID в обычном проходе
     }
+    ImGui::Checkbox("Show light gizmos", &show_light_gizmos);
+    ImGui::Separator();
 
     if (ImGui::CollapsingHeader("Ambient", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::ColorEdit3("Color##amb", ambient_color);
@@ -1227,6 +1462,92 @@ void render(const graphics::internal::FrameData& fd) {
                                 1, 1, &model_descriptor_sets[1], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
         vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+    }
+    if (show_light_gizmos) {
+        vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gizmo_pipeline);
+
+        VkDeviceSize offset = 0;
+        struct PushData { float mvp[16]; float color[4]; } push{};
+
+        // --- Point light gizmos (cube) ---
+        vkCmdBindVertexBuffers(cmd, 0, 1, &cube_vertex_buffer, &offset);
+        for (const auto& pl : point_lights) {
+            // model = translate(pl.position)
+            Mat4 m = translation(pl.position[0], pl.position[1], pl.position[2]);
+            Mat4 mvp = multiply(proj, multiply(view, m));
+            std::copy(mvp.begin(), mvp.end(), push.mvp);
+            push.color[0] = pl.color[0];
+            push.color[1] = pl.color[1];
+            push.color[2] = pl.color[2];
+            push.color[3] = 1.0f;
+            vkCmdPushConstants(cmd, gizmo_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
+                            0, sizeof(push), &push);
+            vkCmdDraw(cmd, cube_vertex_count, 1, 0, 0);
+        }
+
+        // --- Spot light gizmos (cone) ---
+        vkCmdBindVertexBuffers(cmd, 0, 1, &cone_vertex_buffer, &offset);
+        for (const auto& sl : spot_lights) {
+            // построим model: translate(spot.position) * rotate(-Y → direction) * scale(radius, length, radius)
+            // 1) длина конуса: от 1 до 2 единиц, чтобы был заметен
+            const float length = 2.0f;
+            // 2) outerCos → угол → radius = tan(outerAngle) * length
+            float outerAngle = std::acos(std::clamp(sl.angles[1], -1.0f, 1.0f));
+            float radius = std::tan(outerAngle) * length;
+            if (radius > 5.0f) radius = 5.0f;   // ограничим, чтобы не «разъехалось»
+            if (radius < 0.05f) radius = 0.05f;
+
+            // 3) поворот: локальная -Y → direction spot light
+            float dirX = sl.direction[0], dirY = sl.direction[1], dirZ = sl.direction[2];
+            float dLen = std::sqrt(dirX*dirX + dirY*dirY + dirZ*dirZ);
+            if (dLen < 1e-6f) { dirY = -1.0f; dLen = 1.0f; }
+            dirX /= dLen; dirY /= dLen; dirZ /= dLen;
+
+            // Строим ортонормальный базис: forward = direction, up = любой перпендикуляр
+            // Локальная -Y должна стать direction, значит forward = -direction
+            float fx = -dirX, fy = -dirY, fz = -dirZ;
+            // right = forward × worldUp
+            float ux = 0.0f, uy = 1.0f, uz = 0.0f;
+            float rx = fy*uz - fz*uy;
+            float ry = fz*ux - fx*uz;
+            float rz = fx*uy - fy*ux;
+            float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
+            if (rlen < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
+            rx /= rlen; ry /= rlen; rz /= rlen;
+            // up = right × forward
+            float upx = ry*fz - rz*fy;
+            float upy = rz*fx - rx*fz;
+            float upz = rx*fy - ry*fx;
+
+            // Матрица поворота (right, up, forward) — но forward = -Y_local, а нам нужно, чтобы
+            // локальная -Y (0,-1,0) стала direction. Значит direction = forward_rotated.
+            // Если forward_local = (0,0,-1), то после поворота forward = (fx,fy,fz).
+            // У нас локальная ось конуса = -Y (0,-1,0). Значит поворот должен отобразить (0,-1,0) → (dirX,dirY,dirZ).
+            // Проще: строим матрицу, где 2-й столбец = -direction (т.к. -Y_local ↦ direction).
+            // Но для полноты сделаем через базис: up = -direction, forward = что-то перпендикулярное.
+            // Для простоты используем уже посчитанные right и пересчитываем up:
+            // direction_new = -Y_local. right_new = right_old. up_new = direction × right.
+            float up2x = dirY*rz - dirZ*ry;
+            float up2y = dirZ*rx - dirX*rz;
+            float up2z = dirX*ry - dirY*rx;
+
+            // mvp = proj * view * translate(pos) * [right, -direction, up2] * scale
+            // Внимание: столбцы матрицы поворота — это образы базисных векторов.
+            // Локальная X → right, локальная Y → -direction (т.к. конус в -Y_local), локальная Z → up2
+            Mat4 rot = identity();
+            rot[0] = rx * radius;    rot[4] = -dirX * length;  rot[8]  = up2x * radius;
+            rot[1] = ry * radius;    rot[5] = -dirY * length;  rot[9]  = up2y * radius;
+            rot[2] = rz * radius;    rot[6] = -dirZ * length;  rot[10] = up2z * radius;
+
+            Mat4 m = multiply(translation(sl.position[0], sl.position[1], sl.position[2]), rot);
+            Mat4 mvp = multiply(proj, multiply(view, m));
+            std::copy(mvp.begin(), mvp.end(), push.mvp);
+            // Цвет конуса — белый (по требованию: «белыми линиями конус»)
+            push.color[0] = 1.0f; push.color[1] = 1.0f; push.color[2] = 1.0f; push.color[3] = 1.0f;
+            vkCmdPushConstants(cmd, gizmo_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
+                            0, sizeof(push), &push);
+            vkCmdDraw(cmd, cone_vertex_count, 1, 0, 0);
+        }
     }
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);

@@ -105,6 +105,8 @@ if(GLSLC_FOUND)
 
 	compile_shader(torus.vert)
 	compile_shader(torus.frag)
+	compile_shader(gizmo.vert)
+	compile_shader(gizmo.frag)
 
 	add_custom_target(shaders DEPENDS ${_SHADER_BINARIES})
 	add_dependencies(${PROJECT_NAME} shaders)
