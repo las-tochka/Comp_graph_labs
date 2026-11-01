@@ -31,10 +31,12 @@ struct Vertex {
 struct SceneData {
     float view[16];
     float proj[16];
-    float cameraPos[4];      // xyz + w unused
-    float ambient[4];        // rgb + intensity в .w
-    float dirLightDir[4];    // xyz (нормализованный, ОТ источника) + w unused
-    float dirLightColor[4];  // rgb + intensity в .w
+    float cameraPos[4];
+    float ambient[4];
+    float dirLightDir[4];
+    float dirLightColor[4];
+    int   pointLightCountPacked[4];
+    int   spotLightCountPacked[4];
 };
 
 struct ObjectData {
@@ -43,6 +45,23 @@ struct ObjectData {
     float albedo[4];         // rgb + alpha
     float specColor[4];      // rgb + shininess в .w
 };
+
+struct PointLight {
+    float position[4];   // xyz + w unused (выравнивание std430)
+    float color[4];      // rgb + intensity в .w
+    float attenuation[4];// constant, linear, quadratic, w unused
+};
+
+struct SpotLight {
+    float position[4];    // xyz + w unused
+    float direction[4];   // xyz (куда светит, нормализованный) + w unused
+    float color[4];       // rgb + intensity в .w
+    float attenuation[4]; // constant, linear, quadratic, w unused
+    float angles[4];      // innerCos, outerCos, w unused, w unused
+};
+
+constexpr uint32_t MAX_POINT_LIGHTS = 64;   // верхняя граница ёмкости буфера
+constexpr uint32_t MAX_SPOT_LIGHTS = 32;
 
 VkBuffer vertex_buffer = VK_NULL_HANDLE;
 VmaAllocation vertex_allocation = VK_NULL_HANDLE;
@@ -59,6 +78,12 @@ VkShaderModule vertex_shader = VK_NULL_HANDLE;
 VkShaderModule fragment_shader = VK_NULL_HANDLE;
 VkBuffer vertex_buffer_static = VK_NULL_HANDLE;
 VmaAllocation vertex_allocation_static = VK_NULL_HANDLE;
+VkBuffer point_lights_buffer = VK_NULL_HANDLE;
+VmaAllocation point_lights_allocation = VK_NULL_HANDLE;
+std::vector<PointLight> point_lights;
+VkBuffer spot_lights_buffer = VK_NULL_HANDLE;
+VmaAllocation spot_lights_allocation = VK_NULL_HANDLE;
+std::vector<SpotLight> spot_lights;
 float static_color_center[3] = {0.2f, 0.1f, 0.1f};
 float static_color_edge[3]   = {0.8f, 0.2f, 0.2f};
 
@@ -203,6 +228,57 @@ Mat4 lookAt(const float eye[3], float yawDeg, float pitchDeg) {
     return m;
 }
 
+bool setupDefaultScene() {
+    point_lights.clear();
+    PointLight defaultLight{};
+    defaultLight.position[0] =  2.0f;
+    defaultLight.position[1] =  2.0f;
+    defaultLight.position[2] =  2.0f;
+    defaultLight.position[3] =  1.0f;
+    defaultLight.color[0] = 1.0f;
+    defaultLight.color[1] = 0.6f;
+    defaultLight.color[2] = 0.3f;
+    defaultLight.color[3] = 3.0f;
+    defaultLight.attenuation[0] = 1.0f;
+    defaultLight.attenuation[1] = 0.09f;
+    defaultLight.attenuation[2] = 0.032f;
+    defaultLight.attenuation[3] = 0.0f;
+    point_lights.push_back(defaultLight);
+    spot_lights.clear();
+    SpotLight spot{};
+    spot.position[0] = -2.0f;
+    spot.position[1] =  3.0f;
+    spot.position[2] =  3.0f;
+    spot.position[3] =  1.0f;
+    // направление — вниз-вправо на тор
+    spot.direction[0] =  0.5f;
+    spot.direction[1] = -1.0f;
+    spot.direction[2] = -1.0f;
+    spot.direction[3] =  0.0f;
+    // нормализуем direction
+    {
+        float dx = spot.direction[0], dy = spot.direction[1], dz = spot.direction[2];
+        float len = std::sqrt(dx*dx + dy*dy + dz*dz);
+        if (len > 1e-6f) { spot.direction[0] = dx/len; spot.direction[1] = dy/len; spot.direction[2] = dz/len; }
+    }
+    spot.color[0] = 0.7f;
+    spot.color[1] = 0.8f;
+    spot.color[2] = 1.0f;
+    spot.color[3] = 4.0f;   // intensity
+    spot.attenuation[0] = 1.0f;
+    spot.attenuation[1] = 0.09f;
+    spot.attenuation[2] = 0.032f;
+    spot.attenuation[3] = 0.0f;
+    // углы: внутренний 20°, внешний 30° — в косинусах
+    constexpr float DEG2RAD = PI / 180.0f;
+    spot.angles[0] = std::cos(20.0f * DEG2RAD);   // innerCos
+    spot.angles[1] = std::cos(30.0f * DEG2RAD);   // outerCos
+    spot.angles[2] = 0.0f;
+    spot.angles[3] = 0.0f;
+    spot_lights.push_back(spot);
+    return true;
+}
+
 std::vector<uint32_t> readSpirv(const char* path) {
     std::ifstream file(path, std::ios::binary | std::ios::ate);
     if (!file) { std::cerr << "Cannot open shader: " << path << '\n'; return {}; }
@@ -344,10 +420,46 @@ bool createTorus() {
 
     return true;
 }
+
+bool createPointLightsBuffer() {
+    auto& ctx = graphics::internal::context;
+
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = sizeof(PointLight) * MAX_POINT_LIGHTS;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    if (vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo,
+                        &point_lights_buffer, &point_lights_allocation,
+                        nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create point lights storage buffer\n";
+        return false;
+    }
+    return true;
+}
+
+bool createSpotLightsBuffer() {
+    auto& ctx = graphics::internal::context;
+
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = sizeof(SpotLight) * MAX_SPOT_LIGHTS;
+    bufferInfo.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    if (vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo,
+                        &spot_lights_buffer, &spot_lights_allocation,
+                        nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create spot lights storage buffer\n";
+        return false;
+    }
+    return true;
+}
+
 bool createSceneDescriptors() {
     auto& ctx = graphics::internal::context;
 
-    // --- Scene UBO ---
     VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = sizeof(SceneData);
     bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
@@ -361,29 +473,41 @@ bool createSceneDescriptors() {
         return false;
     }
 
-    // --- Scene layout: binding 0 = UBO ---
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    // binding 0: scene UBO
+    bindings[0].binding = 0;
+    bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    bindings[0].descriptorCount = 1;
+    bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
+    // binding 1: point lights SSBO
+    bindings[1].binding = 1;
+    bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[1].descriptorCount = 1;
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;   // только frag читает
+
+    bindings[2].binding = 2;
+    bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    bindings[2].descriptorCount = 1;
+    bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 1;
-    layoutInfo.pBindings = &binding;
+    layoutInfo.bindingCount = 3;
+    layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx.device, &layoutInfo, nullptr,
                                     &scene_descriptor_set_layout) != VK_SUCCESS) {
         std::cerr << "Failed to create scene descriptor set layout\n";
         return false;
     }
 
-    // --- Pool: 1 scene set + 2 model sets ---
-    VkDescriptorPoolSize poolSizes[1]{};
+    VkDescriptorPoolSize poolSizes[2]{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     poolSizes[0].descriptorCount = 3;   // 1 scene + 2 model
+    poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    poolSizes[1].descriptorCount = 2;   // point lights
+
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 3;
-    poolInfo.poolSizeCount = 1;
+    poolInfo.poolSizeCount = 2;
     poolInfo.pPoolSizes = poolSizes;
     if (vkCreateDescriptorPool(ctx.device, &poolInfo, nullptr,
                                &descriptor_pool) != VK_SUCCESS) {
@@ -401,18 +525,46 @@ bool createSceneDescriptors() {
         return false;
     }
 
-    VkDescriptorBufferInfo bufInfo{};
-    bufInfo.buffer = scene_uniform_buffer;
-    bufInfo.offset = 0;
-    bufInfo.range  = sizeof(SceneData);
+    // binding 0: UBO
+    VkDescriptorBufferInfo sceneBufInfo{};
+    sceneBufInfo.buffer = scene_uniform_buffer;
+    sceneBufInfo.offset = 0;
+    sceneBufInfo.range  = sizeof(SceneData);
 
-    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-    write.dstSet = scene_descriptor_set;
-    write.dstBinding = 0;
-    write.descriptorCount = 1;
-    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    write.pBufferInfo = &bufInfo;
-    vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+    // binding 1: SSBO
+    VkDescriptorBufferInfo pointBufInfo{};
+    pointBufInfo.buffer = point_lights_buffer;
+    pointBufInfo.offset = 0;
+    pointBufInfo.range  = VK_WHOLE_SIZE;
+
+    VkDescriptorBufferInfo spotBufInfo{};
+    spotBufInfo.buffer = spot_lights_buffer;
+    spotBufInfo.offset = 0;
+    spotBufInfo.range  = VK_WHOLE_SIZE;
+
+    VkWriteDescriptorSet writes[3]{};
+    writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    writes[0].dstSet = scene_descriptor_set;
+    writes[0].dstBinding = 0;
+    writes[0].descriptorCount = 1;
+    writes[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    writes[0].pBufferInfo = &sceneBufInfo;
+
+    writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    writes[1].dstSet = scene_descriptor_set;
+    writes[1].dstBinding = 1;
+    writes[1].descriptorCount = 1;
+    writes[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[1].pBufferInfo = &pointBufInfo;
+
+    writes[2] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    writes[2].dstSet = scene_descriptor_set;
+    writes[2].dstBinding = 2;
+    writes[2].descriptorCount = 1;
+    writes[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+    writes[2].pBufferInfo = &spotBufInfo;
+
+    vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
     return true;
 }
 
@@ -537,6 +689,8 @@ bool createPipeline() {
 
 bool initialize() {
     if (!createTorus()) { std::cerr << "Failed to create torus vertex buffer\n"; return false; }
+    if (!createPointLightsBuffer()) { shutdown(); return false; }
+    if (!createSpotLightsBuffer())  { shutdown(); return false; }
     if (!createSceneDescriptors()) {
         shutdown(); return false;
     }
@@ -545,6 +699,10 @@ bool initialize() {
     }
     if (!createPipeline()) {
         std::cerr << "Failed to create graphics pipeline. Check shaders and glslc.\n";
+        shutdown(); return false;
+    }
+    if (!setupDefaultScene()) {
+        std::cerr << "Failed to create default scene. Check pointlight.\n";
         shutdown(); return false;
     }
     return true;
@@ -564,6 +722,8 @@ void shutdown() {
     if (uniform_buffer) vmaDestroyBuffer(ctx.allocator, uniform_buffer, uniform_allocation);
     if (vertex_buffer_static) vmaDestroyBuffer(ctx.allocator, vertex_buffer_static, vertex_allocation_static);
     if (vertex_buffer) vmaDestroyBuffer(ctx.allocator, vertex_buffer, vertex_allocation);
+    if (point_lights_buffer) vmaDestroyBuffer(ctx.allocator, point_lights_buffer, point_lights_allocation);
+    if (spot_lights_buffer) vmaDestroyBuffer(ctx.allocator, spot_lights_buffer, spot_lights_allocation);
 }
 
 void update(double time) {
@@ -690,6 +850,141 @@ void update(double time) {
         }
     }
 
+    if (ImGui::CollapsingHeader("Point lights", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::Text("Count: %d / %u", (int)point_lights.size(), MAX_POINT_LIGHTS);
+
+        if (ImGui::Button("Add point light")) {
+            if (point_lights.size() < MAX_POINT_LIGHTS) {
+                PointLight pl{};
+                pl.position[0] = 2.0f;
+                pl.position[1] = 2.0f;
+                pl.position[2] = 2.0f;
+                pl.position[3] = 1.0f;
+                pl.color[0] = 1.0f; pl.color[1] = 1.0f; pl.color[2] = 1.0f;
+                pl.color[3] = 2.0f;
+                pl.attenuation[0] = 1.0f;
+                pl.attenuation[1] = 0.0f;
+                pl.attenuation[2] = 1.0f;
+                pl.attenuation[3] = 0.0f;
+                point_lights.push_back(pl);
+            }
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Remove last") && !point_lights.empty()) {
+            point_lights.pop_back();
+        }
+
+        for (int i = 0; i < (int)point_lights.size(); ++i) {
+            ImGui::PushID(i);
+            if (ImGui::TreeNode((void*)(intptr_t)i, "Point light #%d", i)) {
+                ImGui::SliderFloat3("Position##pl",  point_lights[i].position, -10.0f, 10.0f);
+                ImGui::ColorEdit3 ("Color##pl",     point_lights[i].color);
+                ImGui::SliderFloat("Intensity##pl", &point_lights[i].color[3], 0.0f, 10.0f);
+                ImGui::SliderFloat("Constant##pl",  &point_lights[i].attenuation[0], 0.001f, 2.0f);
+                ImGui::SliderFloat("Linear##pl",    &point_lights[i].attenuation[1], 0.0f, 1.0f);
+                ImGui::SliderFloat("Quadratic##pl", &point_lights[i].attenuation[2], 0.0f, 2.0f);
+                bool doRemove = ImGui::Button("Remove##pl");
+                ImGui::TreePop();               // ← TreePop ВСЕГДА внутри if(TreeNode)
+
+                if (doRemove) {
+                    point_lights.erase(point_lights.begin() + i);
+                    ImGui::PopID();             // ← PopID перед break
+                    break;
+                }
+            }
+            ImGui::PopID();       
+        }
+    }
+
+    ImGui::Text("Count: %d / %u", (int)spot_lights.size(), MAX_SPOT_LIGHTS);
+
+    if (ImGui::Button("Add spot light")) {
+        if (spot_lights.size() < MAX_SPOT_LIGHTS) {
+            SpotLight sl{};
+            sl.position[0] = 0.0f; sl.position[1] = 3.0f; sl.position[2] = 3.0f;
+            sl.position[3] = 1.0f;
+            sl.direction[0] = 0.0f; sl.direction[1] = -1.0f; sl.direction[2] = -1.0f;
+            sl.direction[3] = 0.0f;
+            {
+                float dx = sl.direction[0], dy = sl.direction[1], dz = sl.direction[2];
+                float len = std::sqrt(dx*dx + dy*dy + dz*dz);
+                if (len > 1e-6f) { sl.direction[0]=dx/len; sl.direction[1]=dy/len; sl.direction[2]=dz/len; }
+            }
+            sl.color[0] = 1.0f; sl.color[1] = 1.0f; sl.color[2] = 1.0f;
+            sl.color[3] = 3.0f;
+            sl.attenuation[0] = 1.0f;
+            sl.attenuation[1] = 0.0f;
+            sl.attenuation[2] = 1.0f;
+            sl.attenuation[3] = 0.0f;
+            constexpr float DEG2RAD = PI / 180.0f;
+            sl.angles[0] = std::cos(20.0f * DEG2RAD);   // inner 20°
+            sl.angles[1] = std::cos(30.0f * DEG2RAD);   // outer 30°
+            sl.angles[2] = 0.0f;
+            sl.angles[3] = 0.0f;
+            spot_lights.push_back(sl);
+        }
+    }
+    ImGui::SameLine();
+    if (ImGui::Button("Remove last##spot") && !spot_lights.empty()) {
+        spot_lights.pop_back();
+    }
+
+    // --- Цикл с логикой удаления как у point lights ---
+    for (int i = 0; i < (int)spot_lights.size(); ++i) {
+        ImGui::PushID(1000 + i);   // 1000 + i чтобы ID не конфликтовали
+        if (ImGui::TreeNode((void*)(intptr_t)i, "Spot light #%d", i)) {
+            ImGui::SliderFloat3("Position##sl",  spot_lights[i].position, -10.0f, 10.0f);
+            ImGui::SliderFloat3("Direction##sl", spot_lights[i].direction, -1.0f, 1.0f);
+            
+            // нормализация direction после редактирования
+            {
+                float dx = spot_lights[i].direction[0],
+                    dy = spot_lights[i].direction[1],
+                    dz = spot_lights[i].direction[2];
+                float len = std::sqrt(dx*dx + dy*dy + dz*dz);
+                if (len > 1e-6f) {
+                    spot_lights[i].direction[0] = dx/len;
+                    spot_lights[i].direction[1] = dy/len;
+                    spot_lights[i].direction[2] = dz/len;
+                }
+            }
+            ImGui::ColorEdit3 ("Color##sl",     spot_lights[i].color);
+            ImGui::SliderFloat("Intensity##sl", &spot_lights[i].color[3], 0.0f, 10.0f);
+
+            // Углы: показываем в градусах (acos от косинуса), меняем — пересчитываем cos
+            constexpr float RAD2DEG = 180.0f / PI;
+            constexpr float DEG2RAD = PI / 180.0f;
+            float innerDeg = std::acos(std::clamp(spot_lights[i].angles[0], -1.0f, 1.0f)) * RAD2DEG;
+            float outerDeg = std::acos(std::clamp(spot_lights[i].angles[1], -1.0f, 1.0f)) * RAD2DEG;
+            if (ImGui::SliderFloat("Inner angle (deg)##sl", &innerDeg, 1.0f, 89.0f)) {
+                spot_lights[i].angles[0] = std::cos(innerDeg * DEG2RAD);
+            }
+            if (ImGui::SliderFloat("Outer angle (deg)##sl", &outerDeg, 1.0f, 89.0f)) {
+                spot_lights[i].angles[1] = std::cos(outerDeg * DEG2RAD);
+            }
+            // гарантия: outer > inner
+            if (outerDeg <= innerDeg) {
+                outerDeg = innerDeg + 1.0f;
+                spot_lights[i].angles[1] = std::cos(outerDeg * DEG2RAD);
+            }
+
+            ImGui::SliderFloat("Constant##sl",  &spot_lights[i].attenuation[0], 0.001f, 2.0f);
+            ImGui::SliderFloat("Linear##sl",    &spot_lights[i].attenuation[1], 0.0f, 1.0f);
+            ImGui::SliderFloat("Quadratic##sl", &spot_lights[i].attenuation[2], 0.0f, 2.0f);
+
+            // --- ЛОГИКА УДАЛЕНИЯ КАК У POINT LIGHTS ---
+            bool doRemove = ImGui::Button("Remove##sl");
+            ImGui::TreePop();               // ← TreePop ВСЕГДА внутри if(TreeNode)
+
+            if (doRemove) {
+                spot_lights.erase(spot_lights.begin() + i);
+                ImGui::PopID();             // ← PopID перед break
+                break;                      // ← break, так как вектор изменился
+            }
+        }
+        ImGui::PopID();                     // ← PopID в обычном проходе
+    }
+
     if (ImGui::CollapsingHeader("Ambient", ImGuiTreeNodeFlags_DefaultOpen)) {
         ImGui::ColorEdit3("Color##amb", ambient_color);
         ImGui::SliderFloat("Intensity##amb", &ambient_intensity, 0.0f, 2.0f);
@@ -759,6 +1054,16 @@ void render(const graphics::internal::FrameData& fd) {
     scene.dirLightColor[2] = dir_light_color[2];
     scene.dirLightColor[3] = dir_light_intensity;
 
+    // --- Point lights: обновить scene.pointLightCountPacked ---
+    scene.pointLightCountPacked[0] = static_cast<int>(point_lights.size());
+    scene.pointLightCountPacked[1] = 0;
+    scene.pointLightCountPacked[2] = 0;
+    scene.pointLightCountPacked[3] = 0;
+
+    scene.spotLightCountPacked[0] = static_cast<int>(spot_lights.size());
+    scene.spotLightCountPacked[1] = 0;
+    scene.spotLightCountPacked[2] = 0;
+    scene.spotLightCountPacked[3] = 0;
     // --- ObjectData для двух торов ---
     auto makeNormalMatrix = [](const Mat4& m) {
         // Для матриц с равномерным/неравномерным масштабом и только поворотом+масштабом
@@ -833,6 +1138,43 @@ void render(const graphics::internal::FrameData& fd) {
         std::cerr << "Failed to map scene uniform buffer\n";
     }
 
+    bool pointLightsReady = false;
+    if (!point_lights.empty()) {
+        if (vmaMapMemory(ctx.allocator, point_lights_allocation, &mapped) == VK_SUCCESS) {
+            std::memcpy(mapped, point_lights.data(),
+                        sizeof(PointLight) * point_lights.size());
+            if (vmaFlushAllocation(ctx.allocator, point_lights_allocation, 0,
+                                sizeof(PointLight) * point_lights.size()) == VK_SUCCESS) {
+                pointLightsReady = true;
+            } else {
+                std::cerr << "Failed to flush point lights buffer\n";
+            }
+            vmaUnmapMemory(ctx.allocator, point_lights_allocation);
+        } else {
+            std::cerr << "Failed to map point lights buffer\n";
+        }
+    } else {
+        pointLightsReady = true;   // 0 источников — писать нечего, это ок
+    }
+
+    bool spotLightsReady = false;
+    if (!spot_lights.empty()) {
+        if (vmaMapMemory(ctx.allocator, spot_lights_allocation, &mapped) == VK_SUCCESS) {
+            std::memcpy(mapped, spot_lights.data(), sizeof(SpotLight) * spot_lights.size());
+            if (vmaFlushAllocation(ctx.allocator, spot_lights_allocation, 0,
+                                sizeof(SpotLight) * spot_lights.size()) == VK_SUCCESS) {
+                spotLightsReady = true;
+            } else {
+                std::cerr << "Failed to flush spot lights buffer\n";
+            }
+            vmaUnmapMemory(ctx.allocator, spot_lights_allocation);
+        } else {
+            std::cerr << "Failed to map spot lights buffer\n";
+        }
+    } else {
+        spotLightsReady = true;
+    }
+
     // Model
     if (vmaMapMemory(ctx.allocator, uniform_allocation, &mapped) == VK_SUCCESS) {
         auto* bytes = static_cast<uint8_t*>(mapped);
@@ -869,7 +1211,7 @@ void render(const graphics::internal::FrameData& fd) {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    if (sceneReady && modelReady) {
+    if (sceneReady && modelReady && pointLightsReady && spotLightsReady) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 0, 1, &scene_descriptor_set, 0, nullptr);
 
