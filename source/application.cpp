@@ -41,26 +41,26 @@ struct SceneData {
 
 struct ObjectData {
     float model[16];
-    float normalMatrix[16];  // mat4 ради выравнивания std140; используется верх 3x3
-    float albedo[4];         // rgb + alpha
-    float specColor[4];      // rgb + shininess в .w
+    float normalMatrix[16];
+    float albedo[4];
+    float specColor[4];
 };
 
 struct PointLight {
-    float position[4];   // xyz + w unused (выравнивание std430)
-    float color[4];      // rgb + intensity в .w
-    float attenuation[4];// constant, linear, quadratic, w unused
+    float position[4];
+    float color[4];
+    float attenuation[4];
 };
 
 struct SpotLight {
-    float position[4];    // xyz + w unused
-    float direction[4];   // xyz (куда светит, нормализованный) + w unused
-    float color[4];       // rgb + intensity в .w
-    float attenuation[4]; // constant, linear, quadratic, w unused
-    float angles[4];      // innerCos, outerCos, w unused, w unused
+    float position[4];
+    float direction[4];
+    float color[4];
+    float attenuation[4];
+    float angles[4];
 };
 
-constexpr uint32_t MAX_POINT_LIGHTS = 64;   // верхняя граница ёмкости буфера
+constexpr uint32_t MAX_POINT_LIGHTS = 64;
 constexpr uint32_t MAX_SPOT_LIGHTS = 32;
 
 VkBuffer vertex_buffer = VK_NULL_HANDLE;
@@ -109,34 +109,28 @@ float static_scale[3]   = {0.6f, 0.6f, 0.6f};
 float static_tint[3]    = {1.0f, 0.6f, 0.25f};
 float static_brightness = 3.0f;
 
-// --- NEW: scene descriptor ---
 VkBuffer scene_uniform_buffer = VK_NULL_HANDLE;
 VmaAllocation scene_uniform_allocation = VK_NULL_HANDLE;
 VkDescriptorSetLayout scene_descriptor_set_layout = VK_NULL_HANDLE;
 VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
 
-// --- NEW: model descriptor (текущий переименовываем) ---
 VkDescriptorSetLayout model_descriptor_set_layout = VK_NULL_HANDLE;
 VkDescriptorSet model_descriptor_sets[2]{};
 
-// --- NEW: камера (используется и в шаге 4, но view/proj нужны уже сейчас) ---
 float camera_position[3] = {0.0f, 0.0f, 5.0f};
-float camera_yaw   = -90.0f;   // градусы, смотрим в -Z
+float camera_yaw   = -90.0f;
 float camera_pitch =   0.0f;
-float camera_fov   =  60.0f;   // градусы
+float camera_fov   =  60.0f;
 float camera_near  =   0.1f;
 float camera_far   = 100.0f;
 
-// --- NEW: направленный свет ---
-float dir_light_direction[3] = {-0.5f, -1.0f, -0.3f}; // направление ОТ источника (куда светит)
+float dir_light_direction[3] = {-0.5f, -1.0f, -0.3f};
 float dir_light_color[3]     = {1.0f, 1.0f, 1.0f};
 float dir_light_intensity    = 1.0f;
 
-// --- NEW: ambient ---
 float ambient_color[3]     = {0.1f, 0.1f, 0.12f};
 float ambient_intensity    = 1.0f;
 
-// --- NEW: материал (общий для обоих торов; можно развести позже) ---
 float material_albedo[3]    = {1.0f, 1.0f, 1.0f};
 float material_spec_color[3]= {1.0f, 1.0f, 1.0f};
 float material_shininess    = 32.0f;
@@ -148,20 +142,19 @@ int proc_color_mode = 0;
 bool vertex_colors_dirty = false;
 
 
-// --- Gizmo visualization ---
 VkPipeline gizmo_pipeline = VK_NULL_HANDLE;
 VkPipelineLayout gizmo_pipeline_layout = VK_NULL_HANDLE;
 VkShaderModule gizmo_vertex_shader = VK_NULL_HANDLE;
 VkShaderModule gizmo_fragment_shader = VK_NULL_HANDLE;
 
-VkBuffer cube_vertex_buffer = VK_NULL_HANDLE;   // для point light
+VkBuffer cube_vertex_buffer = VK_NULL_HANDLE;
 VmaAllocation cube_vertex_allocation = VK_NULL_HANDLE;
-VkBuffer cone_vertex_buffer = VK_NULL_HANDLE;   // для spot light (линии)
+VkBuffer cone_vertex_buffer = VK_NULL_HANDLE;
 VmaAllocation cone_vertex_allocation = VK_NULL_HANDLE;
 uint32_t cube_vertex_count = 0;
 uint32_t cone_vertex_count = 0;
 
-bool show_light_gizmos = true;   // глобальный переключатель
+bool show_light_gizmos = true;
 
 using Mat4 = std::array<float, 16>;
 Mat4 identity() {
@@ -200,7 +193,7 @@ Mat4 perspectiveMatrix(float fovDeg, float aspect, float zNear, float zFar) {
     const float f = 1.0f / std::tan(fovDeg * PI / 360.0f);
     Mat4 m{};
     m[0] = f / aspect;
-    m[5] = -f;                                  // flip Y как в текущем коде
+    m[5] = -f;
     m[10] = zFar / (zNear - zFar);
     m[11] = -1.0f;
     m[14] = (zFar * zNear) / (zNear - zFar);
@@ -208,31 +201,27 @@ Mat4 perspectiveMatrix(float fovDeg, float aspect, float zNear, float zFar) {
 }
 
 Mat4 orthoMatrix(float fovDeg, float aspect, float zNear, float zFar) {
-    // орто: используем fovDeg как "вертикальный размер" через tan, чтобы UI FOV работал и тут
     const float halfHeight = std::tan(fovDeg * PI / 360.0f) * 2.5f;
     const float halfWidth  = halfHeight * aspect;
     Mat4 m = identity();
 
     m[0] = 1.0f / halfWidth;
-    m[5] = -1.0f / halfHeight;                  // flip Y
+    m[5] = -1.0f / halfHeight;
     m[10] = 1.0f / (zNear - zFar);
     m[14] = zNear / (zNear - zFar);
     return m;
 }
 
 Mat4 lookAt(const float eye[3], float yawDeg, float pitchDeg) {
-    // Строим forward из yaw/pitch (правша, forward = -Z при yaw=0,pitch=0)
     const float yaw   = yawDeg   * PI / 180.0f;
     const float pitch = pitchDeg * PI / 180.0f;
     float fx = std::cos(pitch) * std::cos(yaw);
     float fy = std::sin(pitch);
     float fz = std::cos(pitch) * std::sin(yaw);
-    // forward, right, up
-    float rx =  fz, ry = 0.0f, rz = -fx;        // right = forward × worldUp(0,1,0)
+    float rx =  fz, ry = 0.0f, rz = -fx;
     float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
     if (rlen < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
     rx /= rlen; ry /= rlen; rz /= rlen;
-    // up = right × forward
     float ux = ry*fz - rz*fy;
     float uy = rz*fx - rx*fz;
     float uz = rx*fy - ry*fx;
@@ -266,12 +255,10 @@ bool setupDefaultScene() {
     spot.position[1] =  3.0f;
     spot.position[2] =  3.0f;
     spot.position[3] =  1.0f;
-    // направление — вниз-вправо на тор
     spot.direction[0] =  0.5f;
     spot.direction[1] = -1.0f;
     spot.direction[2] = -1.0f;
     spot.direction[3] =  0.0f;
-    // нормализуем direction
     {
         float dx = spot.direction[0], dy = spot.direction[1], dz = spot.direction[2];
         float len = std::sqrt(dx*dx + dy*dy + dz*dz);
@@ -280,15 +267,14 @@ bool setupDefaultScene() {
     spot.color[0] = 0.7f;
     spot.color[1] = 0.8f;
     spot.color[2] = 1.0f;
-    spot.color[3] = 4.0f;   // intensity
+    spot.color[3] = 4.0f;
     spot.attenuation[0] = 1.0f;
     spot.attenuation[1] = 0.09f;
     spot.attenuation[2] = 0.032f;
     spot.attenuation[3] = 0.0f;
-    // углы: внутренний 20°, внешний 30° — в косинусах
     constexpr float DEG2RAD = PI / 180.0f;
-    spot.angles[0] = std::cos(20.0f * DEG2RAD);   // innerCos
-    spot.angles[1] = std::cos(30.0f * DEG2RAD);   // outerCos
+    spot.angles[0] = std::cos(20.0f * DEG2RAD);
+    spot.angles[1] = std::cos(30.0f * DEG2RAD);
     spot.angles[2] = 0.0f;
     spot.angles[3] = 0.0f;
     spot_lights.push_back(spot);
@@ -319,15 +305,13 @@ VkShaderModule createShader(const char* path) {
 
 bool createCubeGeometry() {
     auto& ctx = graphics::internal::context;
-    // 36 вершин (6 граней × 2 треугольника × 3 вершины), без индексов
-    const float s = 0.5f;   // half-size
+    const float s = 0.5f;
     Vertex verts[36];
     auto setV = [&](int idx, float x, float y, float z) {
         verts[idx] = Vertex{};
         verts[idx].position[0] = x;
         verts[idx].position[1] = y;
         verts[idx].position[2] = z;
-        // color/normal не используются gizmo-шейдером, но заполним корректно
         verts[idx].color[0] = 1.0f;
         verts[idx].color[1] = 1.0f;
         verts[idx].color[2] = 1.0f;
@@ -373,26 +357,17 @@ bool createCubeGeometry() {
 
 bool createConeGeometry() {
     auto& ctx = graphics::internal::context;
-    // Конус: вершина в (0,0,0), основание на расстоянии L по направлению -Z (в локальных коорд.)
-    // Потом в render() повернём model-матрицей так, чтобы конус смотрел по direction spot light.
-    // Для простоты: основание на плоскости z = -length, радиус r = length * tan(outerAngle).
-    // Но у нас углы разные, поэтому нарисуем "единичный" конус (length=1, radius=1) и масштабируем в render.
     constexpr int SEGMENTS = 16;
     constexpr float LEN = 1.0f;
-    // радиус = tan(outerAngle) * LEN; передадим в render через scale (x,z = radius, y = LEN)
-    // Здесь рисуем конус: вершина (0,0,0) → (0,-1,-1) ... используем -Y как ось конуса (как в spot light direction по умолчанию)
 
     std::vector<Vertex> verts;
-    // Линии: от вершины к точкам основания
     for (int i = 0; i < SEGMENTS; ++i) {
         float a0 = 2.0f * PI * i / SEGMENTS;
         float a1 = 2.0f * PI * (i + 1) / SEGMENTS;
 
-        // Вершина конуса
         Vertex apex{}; apex.position[0]=0; apex.position[1]=0; apex.position[2]=0;
         apex.color[0]=apex.color[1]=apex.color[2]=1.0f;
 
-        // Точка основания на окружности (плоскость XZ, y = -LEN)
         Vertex base0{};
         base0.position[0] = std::cos(a0);
         base0.position[1] = -LEN;
@@ -405,9 +380,7 @@ bool createConeGeometry() {
         base1.position[2] = std::sin(a1);
         base1.color[0]=base1.color[1]=base1.color[2]=1.0f;
 
-        // Ребро: apex → base0
         verts.push_back(apex); verts.push_back(base0);
-        // Ребро: base0 → base1 (окружность основания)
         verts.push_back(base0); verts.push_back(base1);
     }
 
@@ -444,7 +417,7 @@ std::array<float, 3> computeVertexColor(const Vertex& v) {
         float dy = v.position[1];
         float dz = v.position[2];
         float dist = std::sqrt(dx*dx + dy*dy + dz*dz);
-        t = (dist / maxR); // 0..1
+        t = (dist / maxR);
     }
     return {
         proc_color_center[0] + (proc_color_edge[0] - proc_color_center[0]) * t,
@@ -506,14 +479,12 @@ bool createTorus() {
             const float v0 = 2.0f * PI * j / MINOR_SEGMENTS;
             const float v1 = 2.0f * PI * (j + 1) / MINOR_SEGMENTS;
             
-            // Генерируем для первого (динамического) тора
             Vertex a1 = makeVertex(u0, v0, proc_color_center, proc_color_edge, proc_color_mode);
             Vertex b1 = makeVertex(u1, v0, proc_color_center, proc_color_edge, proc_color_mode);
             Vertex c1 = makeVertex(u1, v1, proc_color_center, proc_color_edge, proc_color_mode);
             Vertex d1 = makeVertex(u0, v1, proc_color_center, proc_color_edge, proc_color_mode);
             vertices_dynamic.insert(vertices_dynamic.end(), {a1, b1, c1, a1, c1, d1});
 
-            // Генерируем для второго (статического) тора
             Vertex a2 = makeVertex(u0, v0, static_color_center, static_color_edge, proc_color_mode);
             Vertex b2 = makeVertex(u1, v0, static_color_center, static_color_edge, proc_color_mode);
             Vertex c2 = makeVertex(u1, v1, static_color_center, static_color_edge, proc_color_mode);
@@ -525,7 +496,6 @@ bool createTorus() {
     vertex_count = static_cast<uint32_t>(vertices_dynamic.size());
     auto& ctx = graphics::internal::context;
 
-    // Создаем буферы, если их еще нет
     if (!vertex_buffer) {
         VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
         bufferInfo.size = vertices_dynamic.size() * sizeof(Vertex);
@@ -603,17 +573,15 @@ bool createSceneDescriptors() {
     }
 
     VkDescriptorSetLayoutBinding bindings[3]{};
-    // binding 0: scene UBO
     bindings[0].binding = 0;
     bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
     bindings[0].descriptorCount = 1;
     bindings[0].stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
-    // binding 1: point lights SSBO
     bindings[1].binding = 1;
     bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
     bindings[1].descriptorCount = 1;
-    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;   // только frag читает
+    bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     bindings[2].binding = 2;
     bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
@@ -630,9 +598,9 @@ bool createSceneDescriptors() {
 
     VkDescriptorPoolSize poolSizes[2]{};
     poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSizes[0].descriptorCount = 3;   // 1 scene + 2 model
+    poolSizes[0].descriptorCount = 3;
     poolSizes[1].type = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-    poolSizes[1].descriptorCount = 2;   // point lights
+    poolSizes[1].descriptorCount = 2;
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 3;
@@ -644,7 +612,6 @@ bool createSceneDescriptors() {
         return false;
     }
 
-    // --- Allocate scene set ---
     VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     setInfo.descriptorPool = descriptor_pool;
     setInfo.descriptorSetCount = 1;
@@ -654,13 +621,11 @@ bool createSceneDescriptors() {
         return false;
     }
 
-    // binding 0: UBO
     VkDescriptorBufferInfo sceneBufInfo{};
     sceneBufInfo.buffer = scene_uniform_buffer;
     sceneBufInfo.offset = 0;
     sceneBufInfo.range  = sizeof(SceneData);
 
-    // binding 1: SSBO
     VkDescriptorBufferInfo pointBufInfo{};
     pointBufInfo.buffer = point_lights_buffer;
     pointBufInfo.offset = 0;
@@ -769,14 +734,13 @@ bool createGizmoPipeline() {
         return false;
     }
 
-    // Push constants: mvp (64) + color (16) = 80 байт
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_VERTEX_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(float) * 16 + sizeof(float) * 4;   // 80
+    pushRange.size = sizeof(float) * 16 + sizeof(float) * 4;
 
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layoutInfo.setLayoutCount = 0;   // gizmo не использует дескрипторы
+    layoutInfo.setLayoutCount = 0;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
     if (vkCreatePipelineLayout(ctx.device, &layoutInfo, nullptr, &gizmo_pipeline_layout) != VK_SUCCESS) {
@@ -801,8 +765,7 @@ bool createGizmoPipeline() {
     vertexInput.vertexAttributeDescriptionCount = 3; vertexInput.pVertexAttributeDescriptions = attributes;
 
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
-    assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;   // и для куба (line), и для конуса (line) — единый топология
-    // Хотите куб «сплошным»? Тогда нужно 2 pipeline (TRIANGLE_LIST и LINE_LIST). Для простоты — LINE_LIST для обоих.
+    assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
 
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
     viewport.viewportCount = 1; viewport.scissorCount = 1;
@@ -812,10 +775,10 @@ bool createGizmoPipeline() {
     dynamic.dynamicStateCount = 2; dynamic.pDynamicStates = dynStates;
 
     VkPipelineRasterizationStateCreateInfo raster{VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO};
-    raster.polygonMode = VK_POLYGON_MODE_FILL;   // не LINE — топология уже LINE_LIST
+    raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    raster.lineWidth = 2.0f;   // толщина линий — заметнее
+    raster.lineWidth = 2.0f;
 
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;
@@ -866,7 +829,7 @@ bool createPipeline() {
     VkVertexInputAttributeDescription attributes[3] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, position))},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, color))},
-        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))}   // NEW
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))}
     };
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1; vertexInput.pVertexBindingDescriptions = &binding;
@@ -963,18 +926,15 @@ void update(double time) {
     }
         rotation[0] = tilt_degrees;
     }
-    // WASD-камера (только когда ImGui не захватывает клавиатуру)
     if (!ImGui::GetIO().WantCaptureKeyboard) {
-        const float moveSpeed = 3.0f * delta;   // delta уже есть в update()
+        const float moveSpeed = 3.0f * delta;
         const float yawRad   = camera_yaw   * PI / 180.0f;
         const float pitchRad = camera_pitch * PI / 180.0f;
 
-        // forward (куда смотрит камера) — та же формула, что в lookAt
         float fx = std::cos(pitchRad) * std::cos(yawRad);
         float fy = std::sin(pitchRad);
         float fz = std::cos(pitchRad) * std::sin(yawRad);
 
-        // right = forward × worldUp(0,1,0)
         float rx =  fz, ry = 0.0f, rz = -fx;
         float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
         if (rlen > 1e-6f) { rx /= rlen; ry /= rlen; rz /= rlen; }
@@ -999,8 +959,8 @@ void update(double time) {
             camera_position[1] -= ry * moveSpeed;
             camera_position[2] -= rz * moveSpeed;
         }
-        if (ImGui::IsKeyDown(ImGuiKey_Q)) camera_position[1] -= moveSpeed; // вниз
-        if (ImGui::IsKeyDown(ImGuiKey_E)) camera_position[1] += moveSpeed; // вверх
+        if (ImGui::IsKeyDown(ImGuiKey_Q)) camera_position[1] -= moveSpeed;
+        if (ImGui::IsKeyDown(ImGuiKey_E)) camera_position[1] += moveSpeed;
     }
     ImGui::Begin("Torus controls");
     ImGui::Separator();
@@ -1101,15 +1061,15 @@ void update(double time) {
             if (ImGui::TreeNode((void*)(intptr_t)i, "Point light #%d", i)) {
                 ImGui::SliderFloat3("Position##pl",  point_lights[i].position, -10.0f, 10.0f);
                 ImGui::ColorEdit3 ("Color##pl",     point_lights[i].color);
-                ImGui::SliderFloat("Intensity##pl", &point_lights[i].color[3], 0.0f, 10.0f);
+                ImGui::SliderFloat("Intensity##pl", &point_lights[i].color[3], 0.0f, 20.0f);
                 ImGui::SliderFloat("Constant##pl",  &point_lights[i].attenuation[0], 0.001f, 2.0f);
                 ImGui::SliderFloat("Quadratic##pl", &point_lights[i].attenuation[2], 0.0f, 2.0f);
                 bool doRemove = ImGui::Button("Remove##pl");
-                ImGui::TreePop();               // ← TreePop ВСЕГДА внутри if(TreeNode)
+                ImGui::TreePop();
 
                 if (doRemove) {
                     point_lights.erase(point_lights.begin() + i);
-                    ImGui::PopID();             // ← PopID перед break
+                    ImGui::PopID();
                     break;
                 }
             }
@@ -1138,8 +1098,8 @@ void update(double time) {
             sl.attenuation[2] = 1.0f;
             sl.attenuation[3] = 0.0f;
             constexpr float DEG2RAD = PI / 180.0f;
-            sl.angles[0] = std::cos(20.0f * DEG2RAD);   // inner 20°
-            sl.angles[1] = std::cos(30.0f * DEG2RAD);   // outer 30°
+            sl.angles[0] = std::cos(20.0f * DEG2RAD);
+            sl.angles[1] = std::cos(30.0f * DEG2RAD);
             sl.angles[2] = 0.0f;
             sl.angles[3] = 0.0f;
             spot_lights.push_back(sl);
@@ -1150,14 +1110,12 @@ void update(double time) {
         spot_lights.pop_back();
     }
 
-    // --- Цикл с логикой удаления как у point lights ---
     for (int i = 0; i < (int)spot_lights.size(); ++i) {
-        ImGui::PushID(1000 + i);   // 1000 + i чтобы ID не конфликтовали
+        ImGui::PushID(1000 + i);
         if (ImGui::TreeNode((void*)(intptr_t)i, "Spot light #%d", i)) {
             ImGui::SliderFloat3("Position##sl",  spot_lights[i].position, -10.0f, 10.0f);
             ImGui::SliderFloat3("Direction##sl", spot_lights[i].direction, -1.0f, 1.0f);
             
-            // нормализация direction после редактирования
             {
                 float dx = spot_lights[i].direction[0],
                     dy = spot_lights[i].direction[1],
@@ -1177,25 +1135,18 @@ void update(double time) {
             float outerDeg = std::acos(std::clamp(spot_lights[i].angles[1], -1.0f, 1.0f)) * RAD2DEG;
             float innerDeg = std::acos(std::clamp(spot_lights[i].angles[0], -1.0f, 1.0f)) * RAD2DEG;
 
-            // 2. Слайдер для Внешнего угла (задаёт общий размер пятна)
             if (ImGui::SliderFloat("Outer angle (deg)##sl", &outerDeg, 1.0f, 89.0f)) {
                 spot_lights[i].angles[1] = std::cos(outerDeg * DEG2RAD);
             }
 
-            // 3. Вычисляем текущий процент мягкости (0% = резкий край, 100% = очень мягкий)
             float softnessPct = 0.0f;
             if (outerDeg > 0.01f) {
                 softnessPct = (1.0f - (innerDeg / outerDeg)) * 100.0f;
             }
-            // Ограничиваем на случай мелких погрешностей float
             softnessPct = std::clamp(softnessPct, 0.0f, 100.0f);
 
-            // 4. Слайдер для Мягкости (задаёт внутренний угол как процент от внешнего)
             if (ImGui::SliderFloat("Edge Softness (%%)##sl", &softnessPct, 0.0f, 100.0f, "%.0f%%")) {
-                // innerDeg = outerDeg * (1 - softness/100)
                 innerDeg = outerDeg * (1.0f - softnessPct / 100.0f);
-                // Чтобы край не был совсем резким (чтобы smoothstep не сломался),
-                // оставляем зазор хотя бы в 0.1 градуса
                 if (innerDeg >= outerDeg) {
                     innerDeg = outerDeg - 0.1f;
                 }
@@ -1205,17 +1156,16 @@ void update(double time) {
             ImGui::SliderFloat("Constant##sl",  &spot_lights[i].attenuation[0], 0.001f, 2.0f);
             ImGui::SliderFloat("Quadratic##sl", &spot_lights[i].attenuation[2], 0.0f, 2.0f);
 
-            // --- ЛОГИКА УДАЛЕНИЯ КАК У POINT LIGHTS ---
             bool doRemove = ImGui::Button("Remove##sl");
-            ImGui::TreePop();               // ← TreePop ВСЕГДА внутри if(TreeNode)
+            ImGui::TreePop();
 
             if (doRemove) {
                 spot_lights.erase(spot_lights.begin() + i);
-                ImGui::PopID();             // ← PopID перед break
-                break;                      // ← break, так как вектор изменился
+                ImGui::PopID();
+                break;
             }
         }
-        ImGui::PopID();                     // ← PopID в обычном проходе
+        ImGui::PopID();
     }
     ImGui::Checkbox("Show light gizmos", &show_light_gizmos);
     ImGui::Separator();
@@ -1268,7 +1218,6 @@ void render(const graphics::internal::FrameData& fd) {
         ? perspectiveMatrix(camera_fov, aspect, camera_near, camera_far)
         : orthoMatrix    (camera_fov, aspect, camera_near, camera_far);
 
-    // --- SceneData ---
     SceneData scene{};
     std::copy(view.begin(), view.end(), scene.view);
     std::copy(proj.begin(), proj.end(), scene.proj);
@@ -1289,7 +1238,6 @@ void render(const graphics::internal::FrameData& fd) {
     scene.dirLightColor[2] = dir_light_color[2];
     scene.dirLightColor[3] = dir_light_intensity;
 
-    // --- Point lights: обновить scene.pointLightCountPacked ---
     scene.pointLightCountPacked[0] = static_cast<int>(point_lights.size());
     scene.pointLightCountPacked[1] = 0;
     scene.pointLightCountPacked[2] = 0;
@@ -1299,11 +1247,7 @@ void render(const graphics::internal::FrameData& fd) {
     scene.spotLightCountPacked[1] = 0;
     scene.spotLightCountPacked[2] = 0;
     scene.spotLightCountPacked[3] = 0;
-    // --- ObjectData для двух торов ---
     auto makeNormalMatrix = [](const Mat4& m) {
-        // Для матриц с равномерным/неравномерным масштабом и только поворотом+масштабом
-        // (без сдвига) достаточно взять верхнюю 3x3 и обратить/транспонировать.
-        // Универсально: inverse-transpose. Считаем численно для 3x3.
         float a = m[0], b = m[4], c = m[8];
         float d = m[1], e = m[5], f = m[9];
         float g = m[2], h = m[6], i = m[10];
@@ -1311,7 +1255,6 @@ void render(const graphics::internal::FrameData& fd) {
         Mat4 n = identity();
         if (std::fabs(det) < 1e-8f) return n;
         float inv = 1.0f / det;
-        // inverse
         float A =  (e*i - f*h) * inv;
         float B = -(b*i - c*h) * inv;
         float C =  (b*f - c*e) * inv;
@@ -1321,8 +1264,6 @@ void render(const graphics::internal::FrameData& fd) {
         float G =  (d*h - e*g) * inv;
         float H = -(a*h - b*g) * inv;
         float I =  (a*e - b*d) * inv;
-        // transpose (inverse уже посчитан; для normalMatrix нужен transpose(inverse))
-        // inverse хранится по столбцам: (A,D,G) (B,E,H) (C,F,I)
         n[0] = A; n[4] = D; n[8]  = G;
         n[1] = B; n[5] = E; n[9]  = H;
         n[2] = C; n[6] = F; n[10] = I;
@@ -1330,7 +1271,6 @@ void render(const graphics::internal::FrameData& fd) {
     };
 
     ObjectData objectData[2]{};
-    // тор 0 (динамический)
     std::copy(model.begin(), model.end(), objectData[0].model);
     {
         Mat4 nm = makeNormalMatrix(model);
@@ -1345,7 +1285,6 @@ void render(const graphics::internal::FrameData& fd) {
     objectData[0].specColor[2] = material_spec_color[2];
     objectData[0].specColor[3] = material_shininess;
 
-    // тор 1 (статический)
     std::copy(staticModel.begin(), staticModel.end(), objectData[1].model);
     {
         Mat4 nm = makeNormalMatrix(staticModel);
@@ -1363,7 +1302,6 @@ void render(const graphics::internal::FrameData& fd) {
     bool sceneReady = false, modelReady = false;
     void* mapped = nullptr;
 
-    // Scene
     if (vmaMapMemory(ctx.allocator, scene_uniform_allocation, &mapped) == VK_SUCCESS) {
         std::memcpy(mapped, &scene, sizeof(SceneData));
         if (vmaFlushAllocation(ctx.allocator, scene_uniform_allocation, 0, sizeof(SceneData)) == VK_SUCCESS)
@@ -1389,7 +1327,7 @@ void render(const graphics::internal::FrameData& fd) {
             std::cerr << "Failed to map point lights buffer\n";
         }
     } else {
-        pointLightsReady = true;   // 0 источников — писать нечего, это ок
+        pointLightsReady = true;
     }
 
     bool spotLightsReady = false;
@@ -1410,7 +1348,6 @@ void render(const graphics::internal::FrameData& fd) {
         spotLightsReady = true;
     }
 
-    // Model
     if (vmaMapMemory(ctx.allocator, uniform_allocation, &mapped) == VK_SUCCESS) {
         auto* bytes = static_cast<uint8_t*>(mapped);
         std::memcpy(bytes, &objectData[0], sizeof(ObjectData));
@@ -1451,13 +1388,11 @@ void render(const graphics::internal::FrameData& fd) {
                                 0, 1, &scene_descriptor_set, 0, nullptr);
 
         VkDeviceSize offset = 0;
-        // тор 0
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[0], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
         vkCmdDraw(cmd, vertex_count, 1, 0, 0);
 
-        // тор 1
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[1], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
@@ -1469,10 +1404,8 @@ void render(const graphics::internal::FrameData& fd) {
         VkDeviceSize offset = 0;
         struct PushData { float mvp[16]; float color[4]; } push{};
 
-        // --- Point light gizmos (cube) ---
         vkCmdBindVertexBuffers(cmd, 0, 1, &cube_vertex_buffer, &offset);
         for (const auto& pl : point_lights) {
-            // model = translate(pl.position)
             Mat4 m = translation(pl.position[0], pl.position[1], pl.position[2]);
             Mat4 mvp = multiply(proj, multiply(view, m));
             std::copy(mvp.begin(), mvp.end(), push.mvp);
@@ -1485,28 +1418,20 @@ void render(const graphics::internal::FrameData& fd) {
             vkCmdDraw(cmd, cube_vertex_count, 1, 0, 0);
         }
 
-        // --- Spot light gizmos (cone) ---
         vkCmdBindVertexBuffers(cmd, 0, 1, &cone_vertex_buffer, &offset);
         for (const auto& sl : spot_lights) {
-            // построим model: translate(spot.position) * rotate(-Y → direction) * scale(radius, length, radius)
-            // 1) длина конуса: от 1 до 2 единиц, чтобы был заметен
             const float length = 2.0f;
-            // 2) outerCos → угол → radius = tan(outerAngle) * length
             float outerAngle = std::acos(std::clamp(sl.angles[1], -1.0f, 1.0f));
             float radius = std::tan(outerAngle) * length;
-            if (radius > 5.0f) radius = 5.0f;   // ограничим, чтобы не «разъехалось»
+            if (radius > 5.0f) radius = 5.0f;
             if (radius < 0.05f) radius = 0.05f;
 
-            // 3) поворот: локальная -Y → direction spot light
             float dirX = sl.direction[0], dirY = sl.direction[1], dirZ = sl.direction[2];
             float dLen = std::sqrt(dirX*dirX + dirY*dirY + dirZ*dirZ);
             if (dLen < 1e-6f) { dirY = -1.0f; dLen = 1.0f; }
             dirX /= dLen; dirY /= dLen; dirZ /= dLen;
 
-            // Строим ортонормальный базис: forward = direction, up = любой перпендикуляр
-            // Локальная -Y должна стать direction, значит forward = -direction
             float fx = -dirX, fy = -dirY, fz = -dirZ;
-            // right = forward × worldUp
             float ux = 0.0f, uy = 1.0f, uz = 0.0f;
             float rx = fy*uz - fz*uy;
             float ry = fz*ux - fx*uz;
@@ -1514,26 +1439,11 @@ void render(const graphics::internal::FrameData& fd) {
             float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
             if (rlen < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
             rx /= rlen; ry /= rlen; rz /= rlen;
-            // up = right × forward
-            float upx = ry*fz - rz*fy;
-            float upy = rz*fx - rx*fz;
-            float upz = rx*fy - ry*fx;
 
-            // Матрица поворота (right, up, forward) — но forward = -Y_local, а нам нужно, чтобы
-            // локальная -Y (0,-1,0) стала direction. Значит direction = forward_rotated.
-            // Если forward_local = (0,0,-1), то после поворота forward = (fx,fy,fz).
-            // У нас локальная ось конуса = -Y (0,-1,0). Значит поворот должен отобразить (0,-1,0) → (dirX,dirY,dirZ).
-            // Проще: строим матрицу, где 2-й столбец = -direction (т.к. -Y_local ↦ direction).
-            // Но для полноты сделаем через базис: up = -direction, forward = что-то перпендикулярное.
-            // Для простоты используем уже посчитанные right и пересчитываем up:
-            // direction_new = -Y_local. right_new = right_old. up_new = direction × right.
             float up2x = dirY*rz - dirZ*ry;
             float up2y = dirZ*rx - dirX*rz;
             float up2z = dirX*ry - dirY*rx;
 
-            // mvp = proj * view * translate(pos) * [right, -direction, up2] * scale
-            // Внимание: столбцы матрицы поворота — это образы базисных векторов.
-            // Локальная X → right, локальная Y → -direction (т.к. конус в -Y_local), локальная Z → up2
             Mat4 rot = identity();
             rot[0] = rx * radius;    rot[4] = -dirX * length;  rot[8]  = up2x * radius;
             rot[1] = ry * radius;    rot[5] = -dirY * length;  rot[9]  = up2y * radius;
@@ -1542,7 +1452,6 @@ void render(const graphics::internal::FrameData& fd) {
             Mat4 m = multiply(translation(sl.position[0], sl.position[1], sl.position[2]), rot);
             Mat4 mvp = multiply(proj, multiply(view, m));
             std::copy(mvp.begin(), mvp.end(), push.mvp);
-            // Цвет конуса — белый (по требованию: «белыми линиями конус»)
             push.color[0] = 1.0f; push.color[1] = 1.0f; push.color[2] = 1.0f; push.color[3] = 1.0f;
             vkCmdPushConstants(cmd, gizmo_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                             0, sizeof(push), &push);
