@@ -28,9 +28,20 @@ struct Vertex {
     float color[3];
     float normal[3];
 };
+struct SceneData {
+    float view[16];
+    float proj[16];
+    float cameraPos[4];      // xyz + w unused
+    float ambient[4];        // rgb + intensity в .w
+    float dirLightDir[4];    // xyz (нормализованный, ОТ источника) + w unused
+    float dirLightColor[4];  // rgb + intensity в .w
+};
+
 struct ObjectData {
-    float mvp[16];
-    float tint[4];
+    float model[16];
+    float normalMatrix[16];  // mat4 ради выравнивания std140; используется верх 3x3
+    float albedo[4];         // rgb + alpha
+    float specColor[4];      // rgb + shininess в .w
 };
 
 VkBuffer vertex_buffer = VK_NULL_HANDLE;
@@ -67,11 +78,43 @@ float tilt_degrees = 30.0f;
 float orbit_angle = 0.0f;
 bool orbit_enabled = true;
 
-float static_position[3] = {2.5f, 0.0f, 0.0f};
+float static_position[3] = {3.0f, 0.0f, 0.0f};
 float static_rotation[3] = {0.0f, 0.0f, 0.0f};
 float static_scale[3]   = {0.6f, 0.6f, 0.6f};
 float static_tint[3]    = {1.0f, 0.6f, 0.25f};
 float static_brightness = 3.0f;
+
+// --- NEW: scene descriptor ---
+VkBuffer scene_uniform_buffer = VK_NULL_HANDLE;
+VmaAllocation scene_uniform_allocation = VK_NULL_HANDLE;
+VkDescriptorSetLayout scene_descriptor_set_layout = VK_NULL_HANDLE;
+VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
+
+// --- NEW: model descriptor (текущий переименовываем) ---
+VkDescriptorSetLayout model_descriptor_set_layout = VK_NULL_HANDLE;
+VkDescriptorSet model_descriptor_sets[2]{};
+
+// --- NEW: камера (используется и в шаге 4, но view/proj нужны уже сейчас) ---
+float camera_position[3] = {0.0f, 0.0f, 5.0f};
+float camera_yaw   = -90.0f;   // градусы, смотрим в -Z
+float camera_pitch =   0.0f;
+float camera_fov   =  60.0f;   // градусы
+float camera_near  =   0.1f;
+float camera_far   = 100.0f;
+
+// --- NEW: направленный свет ---
+float dir_light_direction[3] = {-0.5f, -1.0f, -0.3f}; // направление ОТ источника (куда светит)
+float dir_light_color[3]     = {1.0f, 1.0f, 1.0f};
+float dir_light_intensity    = 1.0f;
+
+// --- NEW: ambient ---
+float ambient_color[3]     = {0.1f, 0.1f, 0.12f};
+float ambient_intensity    = 1.0f;
+
+// --- NEW: материал (общий для обоих торов; можно развести позже) ---
+float material_albedo[3]    = {1.0f, 1.0f, 1.0f};
+float material_spec_color[3]= {1.0f, 1.0f, 1.0f};
+float material_shininess    = 32.0f;
 
 
 float proc_color_center[3] = {0.35f, 0.35f, 0.35f};
@@ -111,24 +154,52 @@ Mat4 rotateZ(float a) {
     Mat4 m = identity(); float c = std::cos(a), s = std::sin(a);
     m[0] = c; m[4] = -s; m[1] = s; m[5] = c; return m;
 }
-Mat4 perspectiveMatrix(float aspect) {
-    const float f = 1.0f / std::tan(PI / 6.0f);
+
+Mat4 perspectiveMatrix(float fovDeg, float aspect, float zNear, float zFar) {
+    const float f = 1.0f / std::tan(fovDeg * PI / 360.0f);
     Mat4 m{};
     m[0] = f / aspect;
-    m[5] = -f;
-    m[10] = 100.0f / (0.1f - 100.0f);
+    m[5] = -f;                                  // flip Y как в текущем коде
+    m[10] = zFar / (zNear - zFar);
     m[11] = -1.0f;
-    m[14] = (100.0f * 0.1f) / (0.1f - 100.0f);
+    m[14] = (zFar * zNear) / (zNear - zFar);
     return m;
 }
-Mat4 orthoMatrix(float aspect) {
+
+Mat4 orthoMatrix(float fovDeg, float aspect, float zNear, float zFar) {
+    // орто: используем fovDeg как "вертикальный размер" через tan, чтобы UI FOV работал и тут
+    const float halfHeight = std::tan(fovDeg * PI / 360.0f) * 2.5f;
+    const float halfWidth  = halfHeight * aspect;
     Mat4 m = identity();
-    const float halfHeight = 2.5f;
-    const float halfWidth = halfHeight * aspect;
+
     m[0] = 1.0f / halfWidth;
-    m[5] = -1.0f / halfHeight;
-    m[10] = 1.0f / (0.1f - 100.0f);
-    m[14] = 0.1f / (0.1f - 100.0f);
+    m[5] = -1.0f / halfHeight;                  // flip Y
+    m[10] = 1.0f / (zNear - zFar);
+    m[14] = zNear / (zNear - zFar);
+    return m;
+}
+
+Mat4 lookAt(const float eye[3], float yawDeg, float pitchDeg) {
+    // Строим forward из yaw/pitch (правша, forward = -Z при yaw=0,pitch=0)
+    const float yaw   = yawDeg   * PI / 180.0f;
+    const float pitch = pitchDeg * PI / 180.0f;
+    float fx = std::cos(pitch) * std::cos(yaw);
+    float fy = std::sin(pitch);
+    float fz = std::cos(pitch) * std::sin(yaw);
+    // forward, right, up
+    float rx =  fz, ry = 0.0f, rz = -fx;        // right = forward × worldUp(0,1,0)
+    float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
+    if (rlen < 1e-6f) { rx = 1.0f; ry = 0.0f; rz = 0.0f; rlen = 1.0f; }
+    rx /= rlen; ry /= rlen; rz /= rlen;
+    // up = right × forward
+    float ux = ry*fz - rz*fy;
+    float uy = rz*fx - rx*fz;
+    float uz = rx*fy - ry*fx;
+
+    Mat4 m = identity();
+    m[0] = rx;  m[4] = ry;  m[8]  = rz;  m[12] = -(rx*eye[0] + ry*eye[1] + rz*eye[2]);
+    m[1] = ux;  m[5] = uy;  m[9]  = uz;  m[13] = -(ux*eye[0] + uy*eye[1] + uz*eye[2]);
+    m[2] = -fx; m[6] = -fy; m[10] = -fz; m[14] =  (fx*eye[0] + fy*eye[1] + fz*eye[2]);
     return m;
 }
 
@@ -273,16 +344,86 @@ bool createTorus() {
 
     return true;
 }
+bool createSceneDescriptors() {
+    auto& ctx = graphics::internal::context;
 
-bool createObjectDescriptors() {
+    // --- Scene UBO ---
+    VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bufferInfo.size = sizeof(SceneData);
+    bufferInfo.usage = VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT;
+    bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo allocInfo{};
+    allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
+    if (vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo,
+                        &scene_uniform_buffer, &scene_uniform_allocation,
+                        nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create scene uniform buffer\n";
+        return false;
+    }
+
+    // --- Scene layout: binding 0 = UBO ---
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layoutInfo.bindingCount = 1;
+    layoutInfo.pBindings = &binding;
+    if (vkCreateDescriptorSetLayout(ctx.device, &layoutInfo, nullptr,
+                                    &scene_descriptor_set_layout) != VK_SUCCESS) {
+        std::cerr << "Failed to create scene descriptor set layout\n";
+        return false;
+    }
+
+    // --- Pool: 1 scene set + 2 model sets ---
+    VkDescriptorPoolSize poolSizes[1]{};
+    poolSizes[0].type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    poolSizes[0].descriptorCount = 3;   // 1 scene + 2 model
+    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    poolInfo.maxSets = 3;
+    poolInfo.poolSizeCount = 1;
+    poolInfo.pPoolSizes = poolSizes;
+    if (vkCreateDescriptorPool(ctx.device, &poolInfo, nullptr,
+                               &descriptor_pool) != VK_SUCCESS) {
+        std::cerr << "Failed to create descriptor pool\n";
+        return false;
+    }
+
+    // --- Allocate scene set ---
+    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    setInfo.descriptorPool = descriptor_pool;
+    setInfo.descriptorSetCount = 1;
+    setInfo.pSetLayouts = &scene_descriptor_set_layout;
+    if (vkAllocateDescriptorSets(ctx.device, &setInfo, &scene_descriptor_set) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate scene descriptor set\n";
+        return false;
+    }
+
+    VkDescriptorBufferInfo bufInfo{};
+    bufInfo.buffer = scene_uniform_buffer;
+    bufInfo.offset = 0;
+    bufInfo.range  = sizeof(SceneData);
+
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = scene_descriptor_set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    write.pBufferInfo = &bufInfo;
+    vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+    return true;
+}
+
+bool createModelDescriptors() {
     auto& ctx = graphics::internal::context;
 
     VkPhysicalDeviceProperties deviceProperties{};
     vkGetPhysicalDeviceProperties(ctx.physical_device, &deviceProperties);
     const VkDeviceSize alignment = std::max<VkDeviceSize>(
         1, deviceProperties.limits.minUniformBufferOffsetAlignment);
-    uniform_buffer_stride =
-        ((sizeof(ObjectData) + alignment - 1) / alignment) * alignment;
+    uniform_buffer_stride = ((sizeof(ObjectData) + alignment - 1) / alignment) * alignment;
 
     VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bufferInfo.size = uniform_buffer_stride * 2;
@@ -292,7 +433,7 @@ bool createObjectDescriptors() {
     allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
     if (vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo,
                         &uniform_buffer, &uniform_allocation, nullptr) != VK_SUCCESS) {
-        std::cerr << "Failed to create object uniform buffer\n";
+        std::cerr << "Failed to create model uniform buffer\n";
         return false;
     }
 
@@ -302,55 +443,37 @@ bool createObjectDescriptors() {
     binding.descriptorCount = 1;
     binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
-    VkDescriptorSetLayoutCreateInfo layoutInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     layoutInfo.bindingCount = 1;
     layoutInfo.pBindings = &binding;
     if (vkCreateDescriptorSetLayout(ctx.device, &layoutInfo, nullptr,
-                                    &descriptor_set_layout) != VK_SUCCESS) {
-        std::cerr << "Failed to create object descriptor set layout\n";
+                                    &model_descriptor_set_layout) != VK_SUCCESS) {
+        std::cerr << "Failed to create model descriptor set layout\n";
         return false;
     }
 
-    VkDescriptorPoolSize poolSize{};
-    poolSize.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-    poolSize.descriptorCount = 2;
-    VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
-    poolInfo.maxSets = 2;
-    poolInfo.poolSizeCount = 1;
-    poolInfo.pPoolSizes = &poolSize;
-    if (vkCreateDescriptorPool(ctx.device, &poolInfo, nullptr,
-                               &descriptor_pool) != VK_SUCCESS) {
-        std::cerr << "Failed to create object descriptor pool\n";
-        return false;
-    }
-
-    const VkDescriptorSetLayout layouts[] = {
-        descriptor_set_layout, descriptor_set_layout
-    };
-    VkDescriptorSetAllocateInfo setInfo{
-        VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    const VkDescriptorSetLayout layouts[] = {model_descriptor_set_layout, model_descriptor_set_layout};
+    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
     setInfo.descriptorPool = descriptor_pool;
     setInfo.descriptorSetCount = 2;
     setInfo.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(ctx.device, &setInfo, descriptor_sets) != VK_SUCCESS) {
-        std::cerr << "Failed to allocate object descriptor sets\n";
+    if (vkAllocateDescriptorSets(ctx.device, &setInfo, model_descriptor_sets) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate model descriptor sets\n";
         return false;
     }
 
-    VkDescriptorBufferInfo bufferInfos[2]{};
+    VkDescriptorBufferInfo bufInfos[2]{};
     VkWriteDescriptorSet writes[2]{};
     for (uint32_t i = 0; i < 2; ++i) {
-        bufferInfos[i].buffer = uniform_buffer;
-        bufferInfos[i].offset = uniform_buffer_stride * i;
-        bufferInfos[i].range = sizeof(ObjectData);
-
+        bufInfos[i].buffer = uniform_buffer;
+        bufInfos[i].offset = uniform_buffer_stride * i;
+        bufInfos[i].range  = sizeof(ObjectData);
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = descriptor_sets[i];
+        writes[i].dstSet = model_descriptor_sets[i];
         writes[i].dstBinding = 0;
         writes[i].descriptorCount = 1;
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[i].pBufferInfo = &bufferInfos[i];
+        writes[i].pBufferInfo = &bufInfos[i];
     }
     vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
     return true;
@@ -362,9 +485,9 @@ bool createPipeline() {
     fragment_shader = createShader("shaders/torus.frag.spv");
     if (!vertex_shader || !fragment_shader) return false;
 
-    VkDescriptorSetLayout setLayouts[] = {descriptor_set_layout};
+    VkDescriptorSetLayout setLayouts[] = {scene_descriptor_set_layout, model_descriptor_set_layout};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layoutInfo.setLayoutCount = 1;
+    layoutInfo.setLayoutCount = 2;
     layoutInfo.pSetLayouts = setLayouts;
     if (vkCreatePipelineLayout(ctx.device, &layoutInfo, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
 
@@ -414,14 +537,15 @@ bool createPipeline() {
 
 bool initialize() {
     if (!createTorus()) { std::cerr << "Failed to create torus vertex buffer\n"; return false; }
-    if (!createObjectDescriptors()) {
-        shutdown();
-        return false;
+    if (!createSceneDescriptors()) {
+        shutdown(); return false;
+    }
+    if (!createModelDescriptors()) {
+        shutdown(); return false;
     }
     if (!createPipeline()) {
-        std::cerr << "Failed to create torus graphics pipeline. Check shaders and glslc.\n";
-        shutdown();
-        return false;
+        std::cerr << "Failed to create graphics pipeline. Check shaders and glslc.\n";
+        shutdown(); return false;
     }
     return true;
 }
@@ -431,8 +555,10 @@ void shutdown() {
     vkQueueWaitIdle(ctx.graphics_queue);
     if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
     if (pipeline_layout) vkDestroyPipelineLayout(ctx.device, pipeline_layout, nullptr);
+    if (scene_uniform_buffer) vmaDestroyBuffer(ctx.allocator, scene_uniform_buffer, scene_uniform_allocation);
+    if (scene_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, scene_descriptor_set_layout, nullptr);
     if (descriptor_pool) vkDestroyDescriptorPool(ctx.device, descriptor_pool, nullptr);
-    if (descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, descriptor_set_layout, nullptr);
+    if (model_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, model_descriptor_set_layout, nullptr);
     if (vertex_shader) vkDestroyShaderModule(ctx.device, vertex_shader, nullptr);
     if (fragment_shader) vkDestroyShaderModule(ctx.device, fragment_shader, nullptr);
     if (uniform_buffer) vmaDestroyBuffer(ctx.allocator, uniform_buffer, uniform_allocation);
@@ -455,15 +581,46 @@ void update(double time) {
     }
         rotation[0] = tilt_degrees;
     }
+    // WASD-камера (только когда ImGui не захватывает клавиатуру)
+    if (!ImGui::GetIO().WantCaptureKeyboard) {
+        const float moveSpeed = 3.0f * delta;   // delta уже есть в update()
+        const float yawRad   = camera_yaw   * PI / 180.0f;
+        const float pitchRad = camera_pitch * PI / 180.0f;
+
+        // forward (куда смотрит камера) — та же формула, что в lookAt
+        float fx = std::cos(pitchRad) * std::cos(yawRad);
+        float fy = std::sin(pitchRad);
+        float fz = std::cos(pitchRad) * std::sin(yawRad);
+
+        // right = forward × worldUp(0,1,0)
+        float rx =  fz, ry = 0.0f, rz = -fx;
+        float rlen = std::sqrt(rx*rx + ry*ry + rz*rz);
+        if (rlen > 1e-6f) { rx /= rlen; ry /= rlen; rz /= rlen; }
+
+        if (ImGui::IsKeyDown(ImGuiKey_W)) {
+            camera_position[0] += fx * moveSpeed;
+            camera_position[1] += fy * moveSpeed;
+            camera_position[2] += fz * moveSpeed;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_S)) {
+            camera_position[0] -= fx * moveSpeed;
+            camera_position[1] -= fy * moveSpeed;
+            camera_position[2] -= fz * moveSpeed;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_D)) {
+            camera_position[0] += rx * moveSpeed;
+            camera_position[1] += ry * moveSpeed;
+            camera_position[2] += rz * moveSpeed;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_A)) {
+            camera_position[0] -= rx * moveSpeed;
+            camera_position[1] -= ry * moveSpeed;
+            camera_position[2] -= rz * moveSpeed;
+        }
+        if (ImGui::IsKeyDown(ImGuiKey_Q)) camera_position[1] -= moveSpeed; // вниз
+        if (ImGui::IsKeyDown(ImGuiKey_E)) camera_position[1] += moveSpeed; // вверх
+    }
     ImGui::Begin("Torus controls");
-    ImGui::Text("Variant 7: Torus");
-    ImGui::Separator();
-    ImGui::Text("Projection");
-    if (ImGui::RadioButton("Perspective", perspective))
-        perspective = true;
-    ImGui::SameLine();
-    if (ImGui::RadioButton("Orthographic", !perspective))
-        perspective = false;
     ImGui::Separator();
     ImGui::Text("Position");
     ImGui::SliderFloat3("XYZ##position", position, -3.0f, 3.0f);
@@ -511,6 +668,44 @@ void update(double time) {
         createTorus();
         vertex_colors_dirty = false;
     }
+    ImGui::Text("Lighting & Camera");
+
+    if (ImGui::CollapsingHeader("Camera", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat3("Position##cam", camera_position, -20.0f, 20.0f);
+        ImGui::SliderFloat("Yaw##cam",   &camera_yaw,   -180.0f, 180.0f);
+        ImGui::SliderFloat("Pitch##cam", &camera_pitch,  -89.0f,  89.0f);
+        ImGui::SliderFloat("FOV##cam",   &camera_fov,      5.0f, 120.0f);
+        ImGui::SliderFloat("Near##cam",  &camera_near,   0.01f,   5.0f);
+        ImGui::SliderFloat("Far##cam",   &camera_far,     10.0f, 500.0f);
+        if (ImGui::RadioButton("Perspective##cam", perspective)) perspective = true;
+        ImGui::SameLine();
+        if (ImGui::RadioButton("Orthographic##cam", !perspective)) perspective = false;
+        if (ImGui::Button("Reset camera##cam")) {
+            camera_position[0] = 0.0f; camera_position[1] = 0.0f; camera_position[2] = 5.0f;
+            camera_yaw   = -90.0f;
+            camera_pitch =   0.0f;
+            camera_fov   =  60.0f;
+            camera_near  =   0.1f;
+            camera_far   = 100.0f;
+        }
+    }
+
+    if (ImGui::CollapsingHeader("Ambient", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::ColorEdit3("Color##amb", ambient_color);
+        ImGui::SliderFloat("Intensity##amb", &ambient_intensity, 0.0f, 2.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Directional light", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::SliderFloat3("Direction##dir", dir_light_direction, -1.0f, 1.0f);
+        ImGui::ColorEdit3("Color##dir", dir_light_color);
+        ImGui::SliderFloat("Intensity##dir", &dir_light_intensity, 0.0f, 5.0f);
+    }
+
+    if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
+        ImGui::ColorEdit3("Albedo##mat", material_albedo);
+        ImGui::ColorEdit3("Spec color##mat", material_spec_color);
+        ImGui::SliderFloat("Shininess##mat", &material_shininess, 1.0f, 256.0f);
+    }
     ImGui::End();
 }
 
@@ -519,7 +714,8 @@ void render(const graphics::internal::FrameData& fd) {
     auto& ctx = graphics::internal::context;
 
     const float aspect = static_cast<float>(ctx.swapchain_extent.width) /
-                         std::max(1.0f, static_cast<float>(ctx.swapchain_extent.height));
+                        std::max(1.0f, static_cast<float>(ctx.swapchain_extent.height));
+
     const float ox = orbit_enabled ? orbit_radius * std::cos(orbit_angle) : 0.0f;
     const float oz = orbit_enabled ? orbit_radius * std::sin(orbit_angle) : 0.0f;
 
@@ -530,44 +726,124 @@ void render(const graphics::internal::FrameData& fd) {
                 multiply(rotateX(rotation[0] * PI / 180.0f),
                         scaling(scale[0], scale[1], scale[2]))));
     Mat4 model = multiply(orbitT, multiply(userT, rotM));
-    Mat4 view = translation(0.0f, 0.0f, -5.0f);
-    Mat4 proj = perspective ? perspectiveMatrix(aspect) : orthoMatrix(aspect);
-    Mat4 mvp = multiply(proj, multiply(view, model));
 
     Mat4 staticModel = multiply(translation(static_position[0], static_position[1], static_position[2]),
                         multiply(rotateZ(static_rotation[2] * PI / 180.0f),
                         multiply(rotateY(static_rotation[1] * PI / 180.0f),
                         multiply(rotateX(static_rotation[0] * PI / 180.0f),
                                 scaling(static_scale[0], static_scale[1], static_scale[2])))));
-    Mat4 staticMvp = multiply(proj, multiply(view, staticModel));
+
+    Mat4 view = lookAt(camera_position, camera_yaw, camera_pitch);
+    Mat4 proj = perspective
+        ? perspectiveMatrix(camera_fov, aspect, camera_near, camera_far)
+        : orthoMatrix    (camera_fov, aspect, camera_near, camera_far);
+
+    // --- SceneData ---
+    SceneData scene{};
+    std::copy(view.begin(), view.end(), scene.view);
+    std::copy(proj.begin(), proj.end(), scene.proj);
+    scene.cameraPos[0] = camera_position[0];
+    scene.cameraPos[1] = camera_position[1];
+    scene.cameraPos[2] = camera_position[2];
+    scene.cameraPos[3] = 1.0f;
+    scene.ambient[0] = ambient_color[0] * ambient_intensity;
+    scene.ambient[1] = ambient_color[1] * ambient_intensity;
+    scene.ambient[2] = ambient_color[2] * ambient_intensity;
+    scene.ambient[3] = 1.0f;
+    scene.dirLightDir[0] = dir_light_direction[0];
+    scene.dirLightDir[1] = dir_light_direction[1];
+    scene.dirLightDir[2] = dir_light_direction[2];
+    scene.dirLightDir[3] = 0.0f;
+    scene.dirLightColor[0] = dir_light_color[0];
+    scene.dirLightColor[1] = dir_light_color[1];
+    scene.dirLightColor[2] = dir_light_color[2];
+    scene.dirLightColor[3] = dir_light_intensity;
+
+    // --- ObjectData для двух торов ---
+    auto makeNormalMatrix = [](const Mat4& m) {
+        // Для матриц с равномерным/неравномерным масштабом и только поворотом+масштабом
+        // (без сдвига) достаточно взять верхнюю 3x3 и обратить/транспонировать.
+        // Универсально: inverse-transpose. Считаем численно для 3x3.
+        float a = m[0], b = m[4], c = m[8];
+        float d = m[1], e = m[5], f = m[9];
+        float g = m[2], h = m[6], i = m[10];
+        float det = a*(e*i - f*h) - b*(d*i - f*g) + c*(d*h - e*g);
+        Mat4 n = identity();
+        if (std::fabs(det) < 1e-8f) return n;
+        float inv = 1.0f / det;
+        // inverse
+        float A =  (e*i - f*h) * inv;
+        float B = -(b*i - c*h) * inv;
+        float C =  (b*f - c*e) * inv;
+        float D = -(d*i - f*g) * inv;
+        float E =  (a*i - c*g) * inv;
+        float F = -(a*f - c*d) * inv;
+        float G =  (d*h - e*g) * inv;
+        float H = -(a*h - b*g) * inv;
+        float I =  (a*e - b*d) * inv;
+        // transpose (inverse уже посчитан; для normalMatrix нужен transpose(inverse))
+        // inverse хранится по столбцам: (A,D,G) (B,E,H) (C,F,I)
+        n[0] = A; n[4] = D; n[8]  = G;
+        n[1] = B; n[5] = E; n[9]  = H;
+        n[2] = C; n[6] = F; n[10] = I;
+        return n;
+    };
 
     ObjectData objectData[2]{};
-    std::copy(mvp.begin(), mvp.end(), objectData[0].mvp);
-    objectData[0].tint[0] = tint[0];
-    objectData[0].tint[1] = tint[1];
-    objectData[0].tint[2] = tint[2];
-    objectData[0].tint[3] = 1.0f;
-    std::copy(staticMvp.begin(), staticMvp.end(), objectData[1].mvp);
-    objectData[1].tint[0] = static_tint[0] * static_brightness;
-    objectData[1].tint[1] = static_tint[1] * static_brightness;
-    objectData[1].tint[2] = static_tint[2] * static_brightness;
-    objectData[1].tint[3] = 1.0f;
+    // тор 0 (динамический)
+    std::copy(model.begin(), model.end(), objectData[0].model);
+    {
+        Mat4 nm = makeNormalMatrix(model);
+        std::copy(nm.begin(), nm.end(), objectData[0].normalMatrix);
+    }
+    objectData[0].albedo[0] = material_albedo[0] * tint[0];
+    objectData[0].albedo[1] = material_albedo[1] * tint[1];
+    objectData[0].albedo[2] = material_albedo[2] * tint[2];
+    objectData[0].albedo[3] = 1.0f;
+    objectData[0].specColor[0] = material_spec_color[0];
+    objectData[0].specColor[1] = material_spec_color[1];
+    objectData[0].specColor[2] = material_spec_color[2];
+    objectData[0].specColor[3] = material_shininess;
 
-    bool objectDataReady = false;
+    // тор 1 (статический)
+    std::copy(staticModel.begin(), staticModel.end(), objectData[1].model);
+    {
+        Mat4 nm = makeNormalMatrix(staticModel);
+        std::copy(nm.begin(), nm.end(), objectData[1].normalMatrix);
+    }
+    objectData[1].albedo[0] = material_albedo[0] * static_tint[0] * static_brightness;
+    objectData[1].albedo[1] = material_albedo[1] * static_tint[1] * static_brightness;
+    objectData[1].albedo[2] = material_albedo[2] * static_tint[2] * static_brightness;
+    objectData[1].albedo[3] = 1.0f;
+    objectData[1].specColor[0] = material_spec_color[0];
+    objectData[1].specColor[1] = material_spec_color[1];
+    objectData[1].specColor[2] = material_spec_color[2];
+    objectData[1].specColor[3] = material_shininess;
+
+    bool sceneReady = false, modelReady = false;
     void* mapped = nullptr;
-    if (vmaMapMemory(ctx.allocator, uniform_allocation, &mapped) != VK_SUCCESS) {
-        std::cerr << "Failed to map object uniform buffer\n";
+
+    // Scene
+    if (vmaMapMemory(ctx.allocator, scene_uniform_allocation, &mapped) == VK_SUCCESS) {
+        std::memcpy(mapped, &scene, sizeof(SceneData));
+        if (vmaFlushAllocation(ctx.allocator, scene_uniform_allocation, 0, sizeof(SceneData)) == VK_SUCCESS)
+            sceneReady = true;
+        vmaUnmapMemory(ctx.allocator, scene_uniform_allocation);
     } else {
-        auto* mappedBytes = static_cast<uint8_t*>(mapped);
-        std::memcpy(mappedBytes, &objectData[0], sizeof(ObjectData));
-        std::memcpy(mappedBytes + uniform_buffer_stride, &objectData[1], sizeof(ObjectData));
+        std::cerr << "Failed to map scene uniform buffer\n";
+    }
+
+    // Model
+    if (vmaMapMemory(ctx.allocator, uniform_allocation, &mapped) == VK_SUCCESS) {
+        auto* bytes = static_cast<uint8_t*>(mapped);
+        std::memcpy(bytes, &objectData[0], sizeof(ObjectData));
+        std::memcpy(bytes + uniform_buffer_stride, &objectData[1], sizeof(ObjectData));
         if (vmaFlushAllocation(ctx.allocator, uniform_allocation, 0,
-                               uniform_buffer_stride * 2) != VK_SUCCESS) {
-            std::cerr << "Failed to flush object uniform buffer\n";
-        } else {
-            objectDataReady = true;
-        }
+                            uniform_buffer_stride * 2) == VK_SUCCESS)
+            modelReady = true;
         vmaUnmapMemory(ctx.allocator, uniform_allocation);
+    } else {
+        std::cerr << "Failed to map model uniform buffer\n";
     }
 
     VkCommandBuffer cmd = fd.command_buffer;
@@ -593,14 +869,20 @@ void render(const graphics::internal::FrameData& fd) {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
-    if (objectDataReady) {
-        VkDeviceSize offset = 0;
+    if (sceneReady && modelReady) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-                                0, 1, &descriptor_sets[0], 0, nullptr);
+                                0, 1, &scene_descriptor_set, 0, nullptr);
+
+        VkDeviceSize offset = 0;
+        // тор 0
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                1, 1, &model_descriptor_sets[0], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
         vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+
+        // тор 1
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-                                0, 1, &descriptor_sets[1], 0, nullptr);
+                                1, 1, &model_descriptor_sets[1], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
         vkCmdDraw(cmd, vertex_count, 1, 0, 0);
     }
