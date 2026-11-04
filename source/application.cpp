@@ -14,6 +14,8 @@
 #include <vector>
 #define STB_IMAGE_IMPLEMENTATION
 #include <stb_image.h>
+#define STB_PERLIN_IMPLEMENTATION
+#include <stb_perlin.h>
 
 // cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64
 // cmake --build build-vs --config Debug --parallel 4
@@ -46,7 +48,9 @@ std::vector<const char*> texture_paths;
 std::vector<std::string> texture_names;
 VkDescriptorSetLayout material_descriptor_set_layout = VK_NULL_HANDLE;
 std::vector<VkDescriptorSet> material_descriptor_sets;
-Texture black_texture;  
+Texture black_texture;
+Texture specular_texture;
+Texture emissive_texture;
 
 struct SceneData {
     float view[16];
@@ -437,18 +441,11 @@ static bool createDeviceLocalBuffer(const void* data, VkDeviceSize size,
     return true;
 }
 
-static bool createTextureFromFile(const char* path, Texture& out) {
+static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, Texture& out) {
     auto& ctx = graphics::internal::context;
-
-    int w = 0, h = 0, channels = 0;
-    stbi_uc* pixels = stbi_load(path, &w, &h, &channels, STBI_rgb_alpha);
-    if (!pixels) {
-        std::cerr << "Failed to load texture: " << path
-                  << " (" << stbi_failure_reason() << ")\n";
-        return false;
-    }
     const VkDeviceSize image_size = static_cast<VkDeviceSize>(w) * h * 4;
 
+    // 1) staging buffer
     VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     staging_info.size = image_size;
     staging_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -459,18 +456,17 @@ static bool createTextureFromFile(const char* path, Texture& out) {
     VmaAllocation staging_allocation = VK_NULL_HANDLE;
     if (vmaCreateBuffer(ctx.allocator, &staging_info, &staging_alloc,
                         &staging_buffer, &staging_allocation, nullptr) != VK_SUCCESS) {
-        stbi_image_free(pixels);
         return false;
     }
     void* mapped = nullptr;
     vmaMapMemory(ctx.allocator, staging_allocation, &mapped);
     std::memcpy(mapped, pixels, static_cast<size_t>(image_size));
     vmaUnmapMemory(ctx.allocator, staging_allocation);
-    stbi_image_free(pixels);
 
+    // 2) целевой image
     VkImageCreateInfo img_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     img_info.imageType = VK_IMAGE_TYPE_2D;
-    img_info.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    img_info.extent = {w, h, 1};
     img_info.mipLevels = 1;
     img_info.arrayLayers = 1;
     img_info.format = VK_FORMAT_R8G8B8A8_UNORM;
@@ -487,6 +483,7 @@ static bool createTextureFromFile(const char* path, Texture& out) {
         return false;
     }
 
+    // 3) transition, copy, transition — через staging command buffer
     if (!graphics::internal::beginStagingCommand()) {
         vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
         vmaDestroyImage(ctx.allocator, out.image, out.allocation);
@@ -513,7 +510,7 @@ static bool createTextureFromFile(const char* path, Texture& out) {
     region.bufferImageHeight = 0;
     region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
     region.imageOffset = {0, 0, 0};
-    region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    region.imageExtent = {w, h, 1};
     vkCmdCopyBufferToImage(cmd, staging_buffer, out.image,
                            VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
 
@@ -533,6 +530,7 @@ static bool createTextureFromFile(const char* path, Texture& out) {
     }
     vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
 
+    // 4) view
     VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view_info.image = out.image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -543,6 +541,7 @@ static bool createTextureFromFile(const char* path, Texture& out) {
         return false;
     }
 
+    // 5) sampler
     VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sampler_info.magFilter = VK_FILTER_LINEAR;
     sampler_info.minFilter = VK_FILTER_LINEAR;
@@ -556,8 +555,20 @@ static bool createTextureFromFile(const char* path, Texture& out) {
         vmaDestroyImage(ctx.allocator, out.image, out.allocation);
         return false;
     }
-    std::cout << "Loaded texture: " << path << " (" << w << "x" << h << ")\n";
     return true;
+}
+
+static bool createTextureFromFile(const char* path, Texture& out) {
+    int w = 0, h = 0, ch = 0;
+    stbi_uc* pixels = stbi_load(path, &w, &h, &ch, STBI_rgb_alpha);
+    if (!pixels) {
+        std::cerr << "Failed to load texture: " << path
+                  << " (" << stbi_failure_reason() << ")\n";
+        return false;
+    }
+    bool ok = createTextureFromPixels(pixels, w, h, out);
+    stbi_image_free(pixels);
+    return ok;
 }
 
 static bool createBlackTexture(Texture& out) {
@@ -643,44 +654,96 @@ static bool createBlackTexture(Texture& out) {
     return true;
 }
 
-static bool createMaterialDescriptors() {
+static bool createSpecularTextureFromCPU(uint32_t w, uint32_t h, Texture& out) {
     auto& ctx = graphics::internal::context;
 
-    // 1) set layout: 1 binding, combined image sampler
-    VkDescriptorSetLayoutBinding binding{};
-    binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    binding.descriptorCount = 1;
-    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    // белые круглые пятна на чёрном фоне — «где блестит»
+    std::vector<uint8_t> pixels(w * h * 4, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            float fx = (float)x / w * 8.0f;   // 8 пятен по X
+            float fy = (float)y / h * 8.0f;   // 8 пятен по Y
+            float cx = fx - std::floor(fx) - 0.5f;
+            float cy = fy - std::floor(fy) - 0.5f;
+            float d2 = cx*cx + cy*cy;
+            // только «ячейки» с чётной суммой — шахматка из пятен
+            if ((((int)std::floor(fx) + (int)std::floor(fy)) & 1) == 0) {
+                float v = std::clamp(1.0f - d2 * 4.0f, 0.0f, 1.0f);
+                uint8_t b = static_cast<uint8_t>(v * 255.0f);
+                size_t i = (static_cast<size_t>(y) * w + x) * 4;
+                pixels[i + 0] = b;
+                pixels[i + 1] = b;
+                pixels[i + 2] = b;
+                pixels[i + 3] = 255;
+            } else {
+                size_t i = (static_cast<size_t>(y) * w + x) * 4;
+                pixels[i + 3] = 255;
+            }
+        }
+    }
+    return createTextureFromPixels(pixels.data(), w, h, out);
+}
+
+static bool createEmissiveTextureFromPerlin(uint32_t w, uint32_t h, Texture& out) {
+    std::vector<uint8_t> pixels(w * h * 4, 0);
+    for (uint32_t y = 0; y < h; ++y) {
+        for (uint32_t x = 0; x < w; ++x) {
+            float fx = (float)x / w * 6.0f;
+            float fy = (float)y / h * 6.0f;
+            // 2 октавы шума Перлина
+            float n = stb_perlin_noise3(fx, fy, 0.0f, 0, 0, 0) * 0.5f + 0.5f;
+            n = n * n;  // контраст: больше тёмных участков
+            // «светящиеся» пятна — в тёплом жёлто-оранжевом цвете
+            float r = std::clamp(n * 1.2f, 0.0f, 1.0f);
+            float g = std::clamp(n * 0.8f, 0.0f, 1.0f);
+            float b = std::clamp(n * 0.3f, 0.0f, 1.0f);
+            size_t i = (static_cast<size_t>(y) * w + x) * 4;
+            pixels[i + 0] = static_cast<uint8_t>(r * 255.0f);
+            pixels[i + 1] = static_cast<uint8_t>(g * 255.0f);
+            pixels[i + 2] = static_cast<uint8_t>(b * 255.0f);
+            pixels[i + 3] = 255;
+        }
+    }
+    return createTextureFromPixels(pixels.data(), w, h, out);
+}
+
+static bool createMaterialDescriptors() {
+    auto& ctx = graphics::internal::context;
+    const uint32_t n = static_cast<uint32_t>(textures.size());
+
+    VkDescriptorSetLayoutBinding bindings[3]{};
+    bindings[0].binding = 0; bindings[0].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[0].descriptorCount = 1; bindings[0].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[1].binding = 1; bindings[1].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[1].descriptorCount = 1; bindings[1].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    bindings[2].binding = 2; bindings[2].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    bindings[2].descriptorCount = 1; bindings[2].stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
 
     VkDescriptorSetLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layout_info.bindingCount = 1;
-    layout_info.pBindings = &binding;
+    layout_info.bindingCount = 3;
+    layout_info.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx.device, &layout_info, nullptr,
                                     &material_descriptor_set_layout) != VK_SUCCESS) {
         std::cerr << "Failed to create material descriptor set layout\n";
         return false;
     }
 
-    // 2) расширяем существующий descriptor_pool
-    const uint32_t n = static_cast<uint32_t>(textures.size());
     VkDescriptorPoolSize pool_size{};
     pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    pool_size.descriptorCount = n;
+    pool_size.descriptorCount = n * 3;
     VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     pool_info.maxSets = n;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    VkDescriptorPool material_pool = VK_NULL_HANDLE;
-    if (vkCreateDescriptorPool(ctx.device, &pool_info, nullptr, &material_pool) != VK_SUCCESS) {
+    if (vkCreateDescriptorPool(ctx.device, &pool_info, nullptr,
+                               &material_descriptor_pool) != VK_SUCCESS) {
         std::cerr << "Failed to create material descriptor pool\n";
         return false;
     }
 
-    // 3) аллоцируем N сетов
     std::vector<VkDescriptorSetLayout> layouts(n, material_descriptor_set_layout);
     VkDescriptorSetAllocateInfo alloc_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    alloc_info.descriptorPool = material_pool;
+    alloc_info.descriptorPool = material_descriptor_pool;
     alloc_info.descriptorSetCount = n;
     alloc_info.pSetLayouts = layouts.data();
     material_descriptor_sets.resize(n);
@@ -690,24 +753,28 @@ static bool createMaterialDescriptors() {
         return false;
     }
 
-    // 4) пишем в каждый сет свою текстуру
     for (uint32_t i = 0; i < n; ++i) {
-        VkDescriptorImageInfo img_info{};
-        img_info.sampler = textures[i].sampler;
-        img_info.imageView = textures[i].view;
-        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+        const Texture& albedo   = textures[i];
+        const Texture& specular = (i == 0 && specular_texture.image) ? specular_texture : black_texture;
+        const Texture& emissive = (i == 0 && emissive_texture.image) ? emissive_texture : black_texture;
 
-        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        write.dstSet = material_descriptor_sets[i];
-        write.dstBinding = 0;
-        write.descriptorCount = 1;
-        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-        write.pImageInfo = &img_info;
-        vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+        VkDescriptorImageInfo infos[3]{};
+        infos[0].sampler = albedo.sampler;   infos[0].imageView = albedo.view;
+        infos[1].sampler = specular.sampler; infos[1].imageView = specular.view;
+        infos[2].sampler = emissive.sampler; infos[2].imageView = emissive.view;
+        for (auto& info : infos) info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet writes[3]{};
+        for (int b = 0; b < 3; ++b) {
+            writes[b] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+            writes[b].dstSet = material_descriptor_sets[i];
+            writes[b].dstBinding = static_cast<uint32_t>(b);
+            writes[b].descriptorCount = 1;
+            writes[b].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+            writes[b].pImageInfo = &infos[b];
+        }
+        vkUpdateDescriptorSets(ctx.device, 3, writes, 0, nullptr);
     }
-
-    // сохраняем pool, чтобы потом разрушить — используем поле или глобал
-    material_descriptor_pool = material_pool;
     return true;
 }
 
@@ -1338,6 +1405,13 @@ bool initialize() {
         textures.push_back(black_texture);
         texture_names.push_back("black");
     }
+    if (!createSpecularTextureFromCPU(256, 256, specular_texture)) {
+        std::cerr << "Failed to create procedural specular texture\n";
+    }
+    if (!createEmissiveTextureFromPerlin(256, 256, emissive_texture)) {
+        std::cerr << "Failed to create Perlin emissive texture\n";
+    }
+
     if (!createMaterialDescriptors()) { shutdown(); return false; }
     if (!createPointLightsBuffer()) { shutdown(); return false; }
     if (!createSpotLightsBuffer())  { shutdown(); return false; }
@@ -1364,50 +1438,67 @@ bool initialize() {
 void shutdown() {
     auto& ctx = graphics::internal::context;
     vkQueueWaitIdle(ctx.graphics_queue);
+
     if (pipeline) vkDestroyPipeline(ctx.device, pipeline, nullptr);
     if (pipeline_layout) vkDestroyPipelineLayout(ctx.device, pipeline_layout, nullptr);
+
     if (scene_uniform_buffer) vmaDestroyBuffer(ctx.allocator, scene_uniform_buffer, scene_uniform_allocation);
     if (scene_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, scene_descriptor_set_layout, nullptr);
     if (descriptor_pool) vkDestroyDescriptorPool(ctx.device, descriptor_pool, nullptr);
+
     if (model_descriptor_pool) {
         vkDestroyDescriptorPool(ctx.device, model_descriptor_pool, nullptr);
         model_descriptor_pool = VK_NULL_HANDLE;
     }
     if (model_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, model_descriptor_set_layout, nullptr);
+
     if (vertex_shader) vkDestroyShaderModule(ctx.device, vertex_shader, nullptr);
     if (fragment_shader) vkDestroyShaderModule(ctx.device, fragment_shader, nullptr);
+
     if (uniform_buffer) vmaDestroyBuffer(ctx.allocator, uniform_buffer, uniform_allocation);
     if (vertex_buffer_static) vmaDestroyBuffer(ctx.allocator, vertex_buffer_static, vertex_allocation_static);
     if (vertex_buffer) vmaDestroyBuffer(ctx.allocator, vertex_buffer, vertex_allocation);
     if (point_lights_buffer) vmaDestroyBuffer(ctx.allocator, point_lights_buffer, point_lights_allocation);
     if (spot_lights_buffer) vmaDestroyBuffer(ctx.allocator, spot_lights_buffer, spot_lights_allocation);
+
     if (gizmo_pipeline) vkDestroyPipeline(ctx.device, gizmo_pipeline, nullptr);
     if (gizmo_pipeline_layout) vkDestroyPipelineLayout(ctx.device, gizmo_pipeline_layout, nullptr);
     if (gizmo_vertex_shader) vkDestroyShaderModule(ctx.device, gizmo_vertex_shader, nullptr);
     if (gizmo_fragment_shader) vkDestroyShaderModule(ctx.device, gizmo_fragment_shader, nullptr);
+
     if (cube_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cube_vertex_buffer, cube_vertex_allocation);
     if (cone_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cone_vertex_buffer, cone_vertex_allocation);
     if (index_buffer)        vmaDestroyBuffer(ctx.allocator, index_buffer, index_allocation);
     if (index_buffer_static) vmaDestroyBuffer(ctx.allocator, index_buffer_static, index_allocation_static);
     if (cube_index_buffer)   vmaDestroyBuffer(ctx.allocator, cube_index_buffer, cube_index_allocation);
     if (cone_index_buffer)   vmaDestroyBuffer(ctx.allocator, cone_index_buffer, cone_index_allocation);
-    if (material_descriptor_pool) {
-        vkDestroyDescriptorPool(ctx.device, material_descriptor_pool, nullptr);
-    }
-    if (material_descriptor_set_layout) {
-        vkDestroyDescriptorSetLayout(ctx.device, material_descriptor_set_layout, nullptr);
-    }
-    // текстуры
+
+    if (material_descriptor_pool) vkDestroyDescriptorPool(ctx.device, material_descriptor_pool, nullptr);
+    if (material_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, material_descriptor_set_layout, nullptr);
+
+    // текстуры альбедо
     for (auto& t : textures) {
         if (t.sampler) vkDestroySampler(ctx.device, t.sampler, nullptr);
         if (t.view)    vkDestroyImageView(ctx.device, t.view, nullptr);
         if (t.image)   vmaDestroyImage(ctx.allocator, t.image, t.allocation);
     }
     textures.clear();
-    // black texture (если она не вошла в textures — например, textures.size()==0 fallback)
+
+    // fallback 1x1 чёрная
     if (black_texture.sampler) vkDestroySampler(ctx.device, black_texture.sampler, nullptr);
     if (black_texture.view)    vkDestroyImageView(ctx.device, black_texture.view, nullptr);
     if (black_texture.image)   vmaDestroyImage(ctx.allocator, black_texture.image, black_texture.allocation);
+    black_texture = Texture{};
+
+    if (specular_texture.sampler) vkDestroySampler(ctx.device, specular_texture.sampler, nullptr);
+    if (specular_texture.view)    vkDestroyImageView(ctx.device, specular_texture.view, nullptr);
+    if (specular_texture.image)   vmaDestroyImage(ctx.allocator, specular_texture.image, specular_texture.allocation);
+    specular_texture = Texture{};
+
+    if (emissive_texture.sampler) vkDestroySampler(ctx.device, emissive_texture.sampler, nullptr);
+    if (emissive_texture.view)    vkDestroyImageView(ctx.device, emissive_texture.view, nullptr);
+    if (emissive_texture.image)   vmaDestroyImage(ctx.allocator, emissive_texture.image, emissive_texture.allocation);
+    emissive_texture = Texture{};
 }
 
 void update(double time) {

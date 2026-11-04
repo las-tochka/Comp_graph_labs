@@ -43,6 +43,8 @@ layout(set = 1, binding = 0) uniform ObjectData {
 } obj;
 
 layout(set = 2, binding = 0) uniform sampler2D albedoTex;
+layout(set = 2, binding = 1) uniform sampler2D specularTex;
+layout(set = 2, binding = 2) uniform sampler2D emissiveTex;
 
 layout(location = 3) in vec2 vTexCoord;
 
@@ -54,14 +56,15 @@ layout(push_constant) uniform PushConstants {
 } pc;
 
 vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
-                vec3 albedo, vec3 specColor, float shininess)
+                vec3 albedo, vec3 specColor, float shininess,
+                float specMask)
 {
     float NdotL = max(dot(N, L), 0.0);
     vec3 diffuse = albedo * NdotL;
     vec3 H = normalize(L + V);
     float NdotH = max(dot(N, H), 0.0);
     float specFactor = (NdotL > 0.0) ? pow(NdotH, shininess) : 0.0;
-    vec3 specular = specColor * specFactor;
+    vec3 specular = specColor * specFactor * specMask;   // ← маска
     return (diffuse + specular) * lightColor;
 }
 
@@ -69,9 +72,6 @@ vec3 sampleAlbedo(vec2 uv) {
     if (pc.useTricky == 0) {
         return texture(albedoTex, uv).rgb;
     }
-    // Нетривиальное сэмплирование:
-    // 1) две выборки с разными UV-координатами (сдвинутые по времени)
-    // 2) модуляция цвета (смешение + синусоидальный множитель)
     vec2 uv1 = uv + 0.05 * vec2(sin(pc.time + uv.y * 6.2831),
                                 cos(pc.time + uv.x * 6.2831));
     vec2 uv2 = uv * 2.0 - vec2(pc.time * 0.1, pc.time * 0.13);
@@ -86,16 +86,17 @@ vec3 sampleAlbedo(vec2 uv) {
 void main() {
     vec3 N = normalize(vWorldNormal);
     vec3 V = normalize(scene.cameraPos.xyz - vWorldPos);
+
     vec3 texColor = sampleAlbedo(vTexCoord);
+    float specMask = texture(specularTex, vTexCoord).r;    // 0..1
+    vec3 emissive  = texture(emissiveTex,  vTexCoord).rgb; // 0..1
 
     vec3 color = scene.ambient.rgb * texColor;
 
     vec3 L = normalize(-scene.dirLightDir.xyz);
     vec3 lightColor = scene.dirLightColor.rgb * scene.dirLightColor.a;
-    color += blinnPhong(N, V, L, lightColor,
-                        texColor,
-                        obj.specColor.rgb,
-                        obj.specColor.a);
+    color += blinnPhong(N, V, L, lightColor, texColor,
+                        obj.specColor.rgb, obj.specColor.a, specMask);
 
     int pointCount = scene.pointLightCountPacked.x;
     for (int i = 0; i < pointCount; ++i) {
@@ -116,7 +117,8 @@ void main() {
         color += blinnPhong(N, V, L, radiance,
                             texColor,
                             obj.specColor.rgb,
-                            obj.specColor.a);
+                            obj.specColor.a,
+                            specMask);
     }
     int spotCount = scene.spotLightCountPacked.x;
     for (int i = 0; i < spotCount; ++i) {
@@ -146,8 +148,10 @@ void main() {
         color += blinnPhong(N, V, L, radiance,
                             texColor,
                             obj.specColor.rgb,
-                            obj.specColor.a);
+                            obj.specColor.a,
+                            specMask);
     }
+    color += emissive;
     if (pc.uvDebugMode == 1) {
         vec2 grid = floor(vTexCoord * 10.0);
         float checker = mod(grid.x + grid.y, 2.0);
