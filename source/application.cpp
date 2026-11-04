@@ -441,13 +441,17 @@ bool createCubeGeometry() {
     // -Z
     setV(20, s, -s, -s, 0, 1); setV(21,-s, -s, -s, 0, 0); setV(22,-s,  s, -s, 1, 0); setV(23, s,  s, -s, 1, 1);
 
-    uint32_t idx[36];
+    uint32_t idx[48]; // 8 индексов на грань * 6 граней = 48
     const uint32_t face_offsets[6] = {0, 4, 8, 12, 16, 20};
     for (int f = 0; f < 6; ++f) {
         uint32_t b = face_offsets[f];
-        uint32_t* out = &idx[f * 6];
-        out[0] = b + 0; out[1] = b + 1; out[2] = b + 2;
-        out[3] = b + 0; out[4] = b + 2; out[5] = b + 3;
+        uint32_t* out = &idx[f * 8];
+        
+        // Рисуем 4 ребра квадрата (b+0 -> b+1 -> b+2 -> b+3 -> b+0)
+        out[0] = b + 0; out[1] = b + 1;
+        out[2] = b + 1; out[3] = b + 2;
+        out[4] = b + 2; out[5] = b + 3;
+        out[6] = b + 3; out[7] = b + 0;
     }
 
     if (!createDeviceLocalBuffer(verts, sizeof(verts),
@@ -458,7 +462,7 @@ bool createCubeGeometry() {
                                  cube_index_buffer, cube_index_allocation)) return false;
 
     cube_vertex_count = 24;
-    cube_index_count = 36;
+    cube_index_count = 48; // Теперь 48, а не 36
     return true;
 }
 
@@ -470,7 +474,7 @@ bool createConeGeometry() {
     std::vector<Vertex> verts;
     std::vector<uint32_t> indices;
     verts.reserve(1 + SEGMENTS);
-    indices.reserve(SEGMENTS * 3);
+    indices.reserve(SEGMENTS * 4); // Для LINE_LIST нужно 4 индекса на сектор (2 линии)
 
     // apex (index 0)
     Vertex apex{};
@@ -491,10 +495,17 @@ bool createConeGeometry() {
         b.texCoord[1] = 1.0f;
         verts.push_back(b);
     }
+
+    // Индексы для LINE_LIST: рисуем "боковое ребро" и "ребро основания"
     for (int i = 0; i < SEGMENTS; ++i) {
         int i0 = 1 + i;
         int i1 = 1 + ((i + 1) % SEGMENTS);
+        
+        // Линия от вершины к основанию (apex -> base_i)
         indices.push_back(0);
+        indices.push_back(static_cast<uint32_t>(i0));
+        
+        // Линия по основанию (base_i -> base_i+1)
         indices.push_back(static_cast<uint32_t>(i0));
         indices.push_back(static_cast<uint32_t>(i1));
     }
@@ -507,7 +518,7 @@ bool createConeGeometry() {
                                  cone_index_buffer, cone_index_allocation)) return false;
 
     cone_vertex_count = static_cast<uint32_t>(verts.size());
-    cone_index_count  = static_cast<uint32_t>(indices.size());
+    cone_index_count  = static_cast<uint32_t>(indices.size()); // Теперь 64, а не 48
     return true;
 }
 
