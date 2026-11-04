@@ -46,10 +46,12 @@ layout(set = 2, binding = 0) uniform sampler2D albedoTex;
 
 layout(location = 3) in vec2 vTexCoord;
 
-layout(push_constant) uniform UVDebugPush {
-    int  uvDebugMode;
-    float pad[3];
-} uvpc;
+layout(push_constant) uniform PushConstants {
+    int   useTricky;
+    float time;
+    int   uvDebugMode;
+    float pad0;
+} pc;
 
 vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
                 vec3 albedo, vec3 specColor, float shininess)
@@ -63,16 +65,35 @@ vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
     return (diffuse + specular) * lightColor;
 }
 
+vec3 sampleAlbedo(vec2 uv) {
+    if (pc.useTricky == 0) {
+        return texture(albedoTex, uv).rgb;
+    }
+    // Нетривиальное сэмплирование:
+    // 1) две выборки с разными UV-координатами (сдвинутые по времени)
+    // 2) модуляция цвета (смешение + синусоидальный множитель)
+    vec2 uv1 = uv + 0.05 * vec2(sin(pc.time + uv.y * 6.2831),
+                                cos(pc.time + uv.x * 6.2831));
+    vec2 uv2 = uv * 2.0 - vec2(pc.time * 0.1, pc.time * 0.13);
+
+    vec3 c1 = texture(albedoTex, uv1).rgb;
+    vec3 c2 = texture(albedoTex, uv2).rgb;
+
+    float modFactor = 0.5 + 0.5 * sin(pc.time * 2.0 + uv.x * 10.0);
+    return mix(c1, c2, 0.5) * modFactor;
+}
+
 void main() {
     vec3 N = normalize(vWorldNormal);
     vec3 V = normalize(scene.cameraPos.xyz - vWorldPos);
+    vec3 texColor = sampleAlbedo(vTexCoord);
 
-    vec3 color = scene.ambient.rgb * texture(albedoTex, vTexCoord).rgb;
+    vec3 color = scene.ambient.rgb * texColor;
 
     vec3 L = normalize(-scene.dirLightDir.xyz);
     vec3 lightColor = scene.dirLightColor.rgb * scene.dirLightColor.a;
     color += blinnPhong(N, V, L, lightColor,
-                        texture(albedoTex, vTexCoord).rgb,
+                        texColor,
                         obj.specColor.rgb,
                         obj.specColor.a);
 
@@ -93,7 +114,7 @@ void main() {
 
         vec3 radiance = lightCol * lightInt * atten;
         color += blinnPhong(N, V, L, radiance,
-                            texture(albedoTex, vTexCoord).rgb,
+                            texColor,
                             obj.specColor.rgb,
                             obj.specColor.a);
     }
@@ -123,11 +144,11 @@ void main() {
 
         vec3 radiance = spotCol * spotInt * atten * spotFactor;
         color += blinnPhong(N, V, L, radiance,
-                            texture(albedoTex, vTexCoord).rgb,
+                            texColor,
                             obj.specColor.rgb,
                             obj.specColor.a);
     }
-    if (uvpc.uvDebugMode == 1) {
+    if (pc.uvDebugMode == 1) {
         vec2 grid = floor(vTexCoord * 10.0);
         float checker = mod(grid.x + grid.y, 2.0);
         outColor = vec4(vec3(checker), 1.0);

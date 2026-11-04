@@ -83,6 +83,14 @@ struct SpotLight {
 constexpr uint32_t MAX_POINT_LIGHTS = 64;
 constexpr uint32_t MAX_SPOT_LIGHTS = 32;
 
+struct ObjectPushConstants {
+    int   useTricky;
+    float time;
+    int   uvDebugMode;
+    float pad0;
+};
+static_assert(sizeof(ObjectPushConstants) == 16, "push constant size must be 16");
+
 VkBuffer vertex_buffer = VK_NULL_HANDLE;
 VmaAllocation vertex_allocation = VK_NULL_HANDLE;
 uint32_t vertex_count = 0;
@@ -135,6 +143,7 @@ double previous_time = 0.0;
 float animation_time = 0.0f;
 float orbit_radius = 1.0f;
 int uv_debug_mode = 0;
+bool tricky_sampling = false;
 
 
 float tilt_degrees = 30.0f;
@@ -153,7 +162,8 @@ VkDescriptorSetLayout scene_descriptor_set_layout = VK_NULL_HANDLE;
 VkDescriptorSet scene_descriptor_set = VK_NULL_HANDLE;
 
 VkDescriptorSetLayout model_descriptor_set_layout = VK_NULL_HANDLE;
-VkDescriptorSet model_descriptor_sets[2]{};
+VkDescriptorSet       model_descriptor_set        = VK_NULL_HANDLE;
+VkDescriptorPool      model_descriptor_pool       = VK_NULL_HANDLE;
 
 float camera_position[3] = {0.0f, 0.0f, 5.0f};
 float camera_yaw   = -90.0f;
@@ -661,12 +671,6 @@ static bool createMaterialDescriptors() {
     pool_info.maxSets = n;
     pool_info.poolSizeCount = 1;
     pool_info.pPoolSizes = &pool_size;
-    // ВАЖНО: descriptor_pool уже создан с UNIFORM/STORAGE. Если он создан с флагом
-    // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT — можно пересоздать и 
-    // переаллоцировать все сеты. Проще: СРАЗУ создать pool с учётом COMBINED_IMAGE_SAMPLER,
-    // но у вас в createSceneDescriptors pool создаётся один раз. Тогда сейчас
-    // нужно расширить pool: либо пересоздать его (пересоздаст сеты), либо 
-    // завести отдельный pool для materials. Проще — отдельный pool.
     VkDescriptorPool material_pool = VK_NULL_HANDLE;
     if (vkCreateDescriptorPool(ctx.device, &pool_info, nullptr, &material_pool) != VK_SUCCESS) {
         std::cerr << "Failed to create material descriptor pool\n";
@@ -1111,7 +1115,7 @@ bool createModelDescriptors() {
 
     VkDescriptorSetLayoutBinding binding{};
     binding.binding = 0;
-    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
     binding.descriptorCount = 1;
     binding.stageFlags = VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT;
 
@@ -1124,30 +1128,41 @@ bool createModelDescriptors() {
         return false;
     }
 
-    const VkDescriptorSetLayout layouts[] = {model_descriptor_set_layout, model_descriptor_set_layout};
-    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
-    setInfo.descriptorPool = descriptor_pool;
-    setInfo.descriptorSetCount = 2;
-    setInfo.pSetLayouts = layouts;
-    if (vkAllocateDescriptorSets(ctx.device, &setInfo, model_descriptor_sets) != VK_SUCCESS) {
-        std::cerr << "Failed to allocate model descriptor sets\n";
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    pool_size.descriptorCount = 1;
+
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.maxSets = 1;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    if (vkCreateDescriptorPool(ctx.device, &pool_info, nullptr,
+                               &model_descriptor_pool) != VK_SUCCESS) {
+        std::cerr << "Failed to create model descriptor pool\n";
         return false;
     }
 
-    VkDescriptorBufferInfo bufInfos[2]{};
-    VkWriteDescriptorSet writes[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
-        bufInfos[i].buffer = uniform_buffer;
-        bufInfos[i].offset = uniform_buffer_stride * i;
-        bufInfos[i].range  = sizeof(ObjectData);
-        writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
-        writes[i].dstSet = model_descriptor_sets[i];
-        writes[i].dstBinding = 0;
-        writes[i].descriptorCount = 1;
-        writes[i].descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
-        writes[i].pBufferInfo = &bufInfos[i];
+    VkDescriptorSetAllocateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    setInfo.descriptorPool = model_descriptor_pool;
+    setInfo.descriptorSetCount = 1;
+    setInfo.pSetLayouts = &model_descriptor_set_layout;
+    if (vkAllocateDescriptorSets(ctx.device, &setInfo, &model_descriptor_set) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate model descriptor set\n";
+        return false;
     }
-    vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+
+    VkDescriptorBufferInfo bufInfo{};
+    bufInfo.buffer = uniform_buffer;
+    bufInfo.offset = 0;
+    bufInfo.range  = sizeof(ObjectData);
+
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = model_descriptor_set;
+    write.dstBinding = 0;
+    write.descriptorCount = 1;
+    write.descriptorType = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC;
+    write.pBufferInfo = &bufInfo;
+    vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
     return true;
 }
 
@@ -1241,7 +1256,7 @@ bool createPipeline() {
     VkPushConstantRange pushRange{};
     pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pushRange.offset = 0;
-    pushRange.size = sizeof(int) + sizeof(float) * 3;
+    pushRange.size = 16;
     VkDescriptorSetLayout setLayouts[] = {scene_descriptor_set_layout, model_descriptor_set_layout, material_descriptor_set_layout};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = 3;
@@ -1354,6 +1369,10 @@ void shutdown() {
     if (scene_uniform_buffer) vmaDestroyBuffer(ctx.allocator, scene_uniform_buffer, scene_uniform_allocation);
     if (scene_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, scene_descriptor_set_layout, nullptr);
     if (descriptor_pool) vkDestroyDescriptorPool(ctx.device, descriptor_pool, nullptr);
+    if (model_descriptor_pool) {
+        vkDestroyDescriptorPool(ctx.device, model_descriptor_pool, nullptr);
+        model_descriptor_pool = VK_NULL_HANDLE;
+    }
     if (model_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, model_descriptor_set_layout, nullptr);
     if (vertex_shader) vkDestroyShaderModule(ctx.device, vertex_shader, nullptr);
     if (fragment_shader) vkDestroyShaderModule(ctx.device, fragment_shader, nullptr);
@@ -1467,6 +1486,10 @@ void update(double time) {
         }
         ImGui::TextWrapped("Note: Final color = Tint * VertexColor");
     }
+    ImGui::Separator();
+    ImGui::Text("Tricky sampling (dynamic torus)");
+    ImGui::Checkbox("Enable##tricky", &tricky_sampling);
+    ImGui::TextWrapped("Multiple texture samples with time-modulated UV + color modulation.");
     ImGui::Separator();
     ImGui::Text("Materials");
     const char* names[32] = {};
@@ -1884,32 +1907,36 @@ void render(const graphics::internal::FrameData& fd) {
 
         VkDeviceSize offset = 0;
 
-        // UV-debug push (наследуется обоими торусами)
-        struct UVDebugPush { int mode; float pad[3]; } uvPush{};
-        uvPush.mode = uv_debug_mode;
-
         // ---- первый (динамический) торус ----
-        // set 1: model UBO
+        ObjectPushConstants pc0{};
+        pc0.useTricky   = tricky_sampling ? 1 : 0;
+        pc0.time        = animation_time;
+        pc0.uvDebugMode = uv_debug_mode;
+
+        uint32_t off0 = 0;
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-                                1, 1, &model_descriptor_sets[0], 0, nullptr);
-        // set 2: material (текстура)
+                                1, 1, &model_descriptor_set, 1, &off0);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 2, 1, &material_descriptor_sets[selected_material[0]], 0, nullptr);
-
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
-                        0, sizeof(uvPush), &uvPush);
+                        0, sizeof(pc0), &pc0);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
         vkCmdBindIndexBuffer(cmd, index_buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
 
-        // ---- второй (статический) торус ----
-        // set 1: model UBO
+        // ---- второй (статический) торус: useTricky = 0 всегда ----
+        ObjectPushConstants pc1{};
+        pc1.useTricky   = 0;
+        pc1.time        = animation_time;
+        pc1.uvDebugMode = uv_debug_mode;
+
+        uint32_t off1 = static_cast<uint32_t>(uniform_buffer_stride);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
-                                1, 1, &model_descriptor_sets[1], 0, nullptr);
-        // set 2: material (текстура)
+                                1, 1, &model_descriptor_set, 1, &off1);
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 2, 1, &material_descriptor_sets[selected_material[1]], 0, nullptr);
-
+        vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                        0, sizeof(pc1), &pc1);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
         vkCmdBindIndexBuffer(cmd, index_buffer_static, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
