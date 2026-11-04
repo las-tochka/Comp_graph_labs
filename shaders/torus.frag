@@ -42,6 +42,13 @@ layout(set = 1, binding = 0) uniform ObjectData {
     vec4 specColor;
 } obj;
 
+layout(location = 3) in vec2 vTexCoord;
+
+layout(push_constant) uniform UVDebugPush {
+    int  uvDebugMode;
+    float pad[3];
+} uvpc;
+
 vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
                 vec3 albedo, vec3 specColor, float shininess)
 {
@@ -117,6 +124,12 @@ void main() {
                             obj.albedo.rgb * vColor,
                             obj.specColor.rgb,
                             obj.specColor.a);
+    }
+    if (uvpc.uvDebugMode == 1) {
+        vec2 grid = floor(vTexCoord * 10.0);
+        float checker = mod(grid.x + grid.y, 2.0);
+        outColor = vec4(vec3(checker), 1.0);
+        return;
     }
     outColor = vec4(color, obj.albedo.a);
 }

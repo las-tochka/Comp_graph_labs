@@ -27,6 +27,7 @@ struct Vertex {
     float position[3];
     float color[3];
     float normal[3];
+    float texCoord[2];
 };
 
 struct Texture {
@@ -95,6 +96,22 @@ std::vector<PointLight> point_lights;
 VkBuffer spot_lights_buffer = VK_NULL_HANDLE;
 VmaAllocation spot_lights_allocation = VK_NULL_HANDLE;
 std::vector<SpotLight> spot_lights;
+
+uint32_t index_count = 0;
+
+VkBuffer index_buffer = VK_NULL_HANDLE;
+VmaAllocation index_allocation = VK_NULL_HANDLE;
+VkBuffer index_buffer_static = VK_NULL_HANDLE;
+VmaAllocation index_allocation_static = VK_NULL_HANDLE;
+
+uint32_t cube_index_count = 0;
+VkBuffer cube_index_buffer = VK_NULL_HANDLE;
+VmaAllocation cube_index_allocation = VK_NULL_HANDLE;
+
+uint32_t cone_index_count = 0;
+VkBuffer cone_index_buffer = VK_NULL_HANDLE;
+VmaAllocation cone_index_allocation = VK_NULL_HANDLE;
+
 float static_color_center[3] = {0.2f, 0.1f, 0.1f};
 float static_color_edge[3]   = {0.8f, 0.2f, 0.2f};
 
@@ -108,6 +125,7 @@ float animation_speed = 3.0f;
 double previous_time = 0.0;
 float animation_time = 0.0f;
 float orbit_radius = 1.0f;
+int uv_debug_mode = 0;
 
 
 float tilt_degrees = 30.0f;
@@ -314,55 +332,133 @@ VkShaderModule createShader(const char* path) {
     return module;
 }
 
+static bool createDeviceLocalBuffer(const void* data, VkDeviceSize size,
+                                    VkBufferUsageFlags usage,
+                                    VkBuffer& out_buffer,
+                                    VmaAllocation& out_allocation) {
+    auto& ctx = graphics::internal::context;
+
+    VkBufferCreateInfo dst_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    dst_info.size = size;
+    dst_info.usage = usage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+    dst_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo dst_alloc{};
+    dst_alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    if (vmaCreateBuffer(ctx.allocator, &dst_info, &dst_alloc,
+                        &out_buffer, &out_allocation, nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create device-local buffer\n";
+        return false;
+    }
+
+    VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    staging_info.size = size;
+    staging_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    staging_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo staging_alloc{};
+    staging_alloc.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    VmaAllocation staging_allocation = VK_NULL_HANDLE;
+    if (vmaCreateBuffer(ctx.allocator, &staging_info, &staging_alloc,
+                        &staging_buffer, &staging_allocation, nullptr) != VK_SUCCESS) {
+        std::cerr << "Failed to create staging buffer\n";
+        vmaDestroyBuffer(ctx.allocator, out_buffer, out_allocation);
+        out_buffer = VK_NULL_HANDLE;
+        out_allocation = VK_NULL_HANDLE;
+        return false;
+    }
+
+    void* mapped = nullptr;
+    vmaMapMemory(ctx.allocator, staging_allocation, &mapped);
+    std::memcpy(mapped, data, static_cast<size_t>(size));
+    vmaUnmapMemory(ctx.allocator, staging_allocation);
+
+    if (!graphics::internal::beginStagingCommand()) {
+        vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+        vmaDestroyBuffer(ctx.allocator, out_buffer, out_allocation);
+        out_buffer = VK_NULL_HANDLE; out_allocation = VK_NULL_HANDLE;
+        return false;
+    }
+    VkCommandBuffer cmd = ctx.staging_command_buffer;
+
+    VkBufferCopy region{};
+    region.srcOffset = 0;
+    region.dstOffset = 0;
+    region.size = size;
+    vkCmdCopyBuffer(cmd, staging_buffer, out_buffer, 1, &region);
+
+    VkPipelineStageFlags dst_stage = 0;
+    VkAccessFlags dst_access = 0;
+    if (usage & VK_BUFFER_USAGE_VERTEX_BUFFER_BIT) {
+        dst_stage |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+        dst_access |= VK_ACCESS_VERTEX_ATTRIBUTE_READ_BIT;
+    }
+    if (usage & VK_BUFFER_USAGE_INDEX_BUFFER_BIT) {
+        dst_stage |= VK_PIPELINE_STAGE_VERTEX_INPUT_BIT;
+        dst_access |= VK_ACCESS_INDEX_READ_BIT;
+    }
+    VkBufferMemoryBarrier barrier{VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask = dst_access;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = out_buffer;
+    barrier.offset = 0;
+    barrier.size = VK_WHOLE_SIZE;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage,
+        0, 0, nullptr, 1, &barrier, 0, nullptr);
+
+    if (!graphics::internal::endStagingCommandAndSubmit()) {
+        vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+        vmaDestroyBuffer(ctx.allocator, out_buffer, out_allocation);
+        out_buffer = VK_NULL_HANDLE; out_allocation = VK_NULL_HANDLE;
+        return false;
+    }
+    vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+    return true;
+}
 bool createCubeGeometry() {
     auto& ctx = graphics::internal::context;
     const float s = 0.5f;
-    Vertex verts[36];
-    auto setV = [&](int idx, float x, float y, float z) {
+    Vertex verts[24];
+    auto setV = [&](int idx, float x, float y, float z, float u, float v) {
         verts[idx] = Vertex{};
-        verts[idx].position[0] = x;
-        verts[idx].position[1] = y;
-        verts[idx].position[2] = z;
-        verts[idx].color[0] = 1.0f;
-        verts[idx].color[1] = 1.0f;
-        verts[idx].color[2] = 1.0f;
+        verts[idx].position[0] = x; verts[idx].position[1] = y; verts[idx].position[2] = z;
+        verts[idx].color[0] = 1.0f; verts[idx].color[1] = 1.0f; verts[idx].color[2] = 1.0f;
+        verts[idx].normal[0] = 0.0f; verts[idx].normal[1] = 0.0f; verts[idx].normal[2] = 0.0f;
+        verts[idx].texCoord[0] = u; verts[idx].texCoord[1] = v;
     };
-    // 6 граней, каждая — 2 треугольника
     // +X
-    setV(0,  s, -s, -s); setV(1,  s,  s, -s); setV(2,  s,  s,  s);
-    setV(3,  s, -s, -s); setV(4,  s,  s,  s); setV(5,  s, -s,  s);
+    setV(0,  s, -s, -s, 0, 1); setV(1,  s,  s, -s, 0, 0); setV(2,  s,  s,  s, 1, 0); setV(3,  s, -s,  s, 1, 1);
     // -X
-    setV(6, -s, -s,  s); setV(7, -s,  s,  s); setV(8, -s,  s, -s);
-    setV(9, -s, -s,  s); setV(10,-s,  s, -s); setV(11,-s, -s, -s);
+    setV(4, -s, -s,  s, 0, 1); setV(5, -s,  s,  s, 0, 0); setV(6, -s,  s, -s, 1, 0); setV(7, -s, -s, -s, 1, 1);
     // +Y
-    setV(12,-s,  s, -s); setV(13, s,  s, -s); setV(14, s,  s,  s);
-    setV(15,-s,  s, -s); setV(16, s,  s,  s); setV(17,-s,  s,  s);
+    setV(8, -s,  s, -s, 0, 1); setV(9,  s,  s, -s, 0, 0); setV(10, s,  s,  s, 1, 0); setV(11,-s,  s,  s, 1, 1);
     // -Y
-    setV(18,-s, -s,  s); setV(19, s, -s,  s); setV(20, s, -s, -s);
-    setV(21,-s, -s,  s); setV(22, s, -s, -s); setV(23,-s, -s, -s);
+    setV(12,-s, -s,  s, 0, 1); setV(13, s, -s,  s, 0, 0); setV(14, s, -s, -s, 1, 0); setV(15,-s, -s, -s, 1, 1);
     // +Z
-    setV(24,-s, -s,  s); setV(25, s, -s,  s); setV(26, s,  s,  s);
-    setV(27,-s, -s,  s); setV(28, s,  s,  s); setV(29,-s,  s,  s);
+    setV(16,-s, -s,  s, 0, 1); setV(17, s, -s,  s, 0, 0); setV(18, s,  s,  s, 1, 0); setV(19,-s,  s,  s, 1, 1);
     // -Z
-    setV(30, s, -s, -s); setV(31,-s, -s, -s); setV(32,-s,  s, -s);
-    setV(33, s, -s, -s); setV(34,-s,  s, -s); setV(35, s,  s, -s);
+    setV(20, s, -s, -s, 0, 1); setV(21,-s, -s, -s, 0, 0); setV(22,-s,  s, -s, 1, 0); setV(23, s,  s, -s, 1, 1);
 
-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = sizeof(verts);
-    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VmaAllocationCreateInfo ai{};
-    ai.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-    if (vmaCreateBuffer(ctx.allocator, &bi, &ai, &cube_vertex_buffer,
-                        &cube_vertex_allocation, nullptr) != VK_SUCCESS) {
-        std::cerr << "Failed to create cube vertex buffer\n";
-        return false;
+    uint32_t idx[36];
+    const uint32_t face_offsets[6] = {0, 4, 8, 12, 16, 20};
+    for (int f = 0; f < 6; ++f) {
+        uint32_t b = face_offsets[f];
+        uint32_t* out = &idx[f * 6];
+        out[0] = b + 0; out[1] = b + 1; out[2] = b + 2;
+        out[3] = b + 0; out[4] = b + 2; out[5] = b + 3;
     }
-    void* mapped = nullptr;
-    vmaMapMemory(ctx.allocator, cube_vertex_allocation, &mapped);
-    std::memcpy(mapped, verts, sizeof(verts));
-    vmaUnmapMemory(ctx.allocator, cube_vertex_allocation);
-    cube_vertex_count = 36;
+
+    if (!createDeviceLocalBuffer(verts, sizeof(verts),
+                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                 cube_vertex_buffer, cube_vertex_allocation)) return false;
+    if (!createDeviceLocalBuffer(idx, sizeof(idx),
+                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                 cube_index_buffer, cube_index_allocation)) return false;
+
+    cube_vertex_count = 24;
+    cube_index_count = 36;
     return true;
 }
 
@@ -372,45 +468,46 @@ bool createConeGeometry() {
     constexpr float LEN = 1.0f;
 
     std::vector<Vertex> verts;
+    std::vector<uint32_t> indices;
+    verts.reserve(1 + SEGMENTS);
+    indices.reserve(SEGMENTS * 3);
+
+    // apex (index 0)
+    Vertex apex{};
+    apex.position[0] = 0; apex.position[1] = 0; apex.position[2] = 0;
+    apex.color[0] = apex.color[1] = apex.color[2] = 1.0f;
+    apex.texCoord[0] = 0.5f; apex.texCoord[1] = 0.0f;
+    verts.push_back(apex);
+
+    // base ring (indices 1..SEGMENTS)
     for (int i = 0; i < SEGMENTS; ++i) {
-        float a0 = 2.0f * PI * i / SEGMENTS;
-        float a1 = 2.0f * PI * (i + 1) / SEGMENTS;
-
-        Vertex apex{}; apex.position[0]=0; apex.position[1]=0; apex.position[2]=0;
-        apex.color[0]=apex.color[1]=apex.color[2]=1.0f;
-
-        Vertex base0{};
-        base0.position[0] = std::cos(a0);
-        base0.position[1] = -LEN;
-        base0.position[2] = std::sin(a0);
-        base0.color[0]=base0.color[1]=base0.color[2]=1.0f;
-
-        Vertex base1{};
-        base1.position[0] = std::cos(a1);
-        base1.position[1] = -LEN;
-        base1.position[2] = std::sin(a1);
-        base1.color[0]=base1.color[1]=base1.color[2]=1.0f;
-
-        verts.push_back(apex); verts.push_back(base0);
-        verts.push_back(base0); verts.push_back(base1);
+        float a = 2.0f * PI * i / SEGMENTS;
+        Vertex b{};
+        b.position[0] = std::cos(a);
+        b.position[1] = -LEN;
+        b.position[2] = std::sin(a);
+        b.color[0] = b.color[1] = b.color[2] = 1.0f;
+        b.texCoord[0] = static_cast<float>(i) / SEGMENTS;
+        b.texCoord[1] = 1.0f;
+        verts.push_back(b);
+    }
+    for (int i = 0; i < SEGMENTS; ++i) {
+        int i0 = 1 + i;
+        int i1 = 1 + ((i + 1) % SEGMENTS);
+        indices.push_back(0);
+        indices.push_back(static_cast<uint32_t>(i0));
+        indices.push_back(static_cast<uint32_t>(i1));
     }
 
-    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-    bi.size = verts.size() * sizeof(Vertex);
-    bi.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-    bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    VmaAllocationCreateInfo ai{};
-    ai.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-    if (vmaCreateBuffer(ctx.allocator, &bi, &ai, &cone_vertex_buffer,
-                        &cone_vertex_allocation, nullptr) != VK_SUCCESS) {
-        std::cerr << "Failed to create cone vertex buffer\n";
-        return false;
-    }
-    void* mapped = nullptr;
-    vmaMapMemory(ctx.allocator, cone_vertex_allocation, &mapped);
-    std::memcpy(mapped, verts.data(), bi.size);
-    vmaUnmapMemory(ctx.allocator, cone_vertex_allocation);
+    if (!createDeviceLocalBuffer(verts.data(), verts.size() * sizeof(Vertex),
+                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                 cone_vertex_buffer, cone_vertex_allocation)) return false;
+    if (!createDeviceLocalBuffer(indices.data(), indices.size() * sizeof(uint32_t),
+                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                 cone_index_buffer, cone_index_allocation)) return false;
+
     cone_vertex_count = static_cast<uint32_t>(verts.size());
+    cone_index_count  = static_cast<uint32_t>(indices.size());
     return true;
 }
 
@@ -440,10 +537,14 @@ std::array<float, 3> computeVertexColor(const Vertex& v) {
 bool createTorus() {
     std::vector<Vertex> vertices_dynamic;
     std::vector<Vertex> vertices_static;
-    vertices_dynamic.reserve(MAJOR_SEGMENTS * MINOR_SEGMENTS * 6);
-    vertices_static.reserve(MAJOR_SEGMENTS * MINOR_SEGMENTS * 6);
+    std::vector<uint32_t> indices;
 
-    auto makeVertex = [](float u, float v, float* c_center, float* c_edge, int mode) {
+    const uint32_t quads = MAJOR_SEGMENTS * MINOR_SEGMENTS;
+    vertices_dynamic.reserve(quads * 4);
+    vertices_static.reserve(quads * 4);
+    indices.reserve(quads * 6);
+    auto makeVertex = [](float u, float v, float u_frac, float v_frac,
+                         float* c_center, float* c_edge, int mode) {
         const float cu = std::cos(u), su = std::sin(u);
         const float cv = std::cos(v), sv = std::sin(v);
         Vertex out{};
@@ -461,6 +562,9 @@ bool createTorus() {
             out.normal[1] = ny;
             out.normal[2] = nz;
         }
+
+        out.texCoord[0] = u_frac;
+        out.texCoord[1] = v_frac;
 
         const float maxR = MAJOR_RADIUS + MINOR_RADIUS;
         float nx = (out.position[0] / maxR + 1.0f) * 0.5f;
@@ -484,49 +588,59 @@ bool createTorus() {
     };
 
     for (uint32_t i = 0; i < MAJOR_SEGMENTS; ++i) {
-        const float u0 = 2.0f * PI * i / MAJOR_SEGMENTS;
-        const float u1 = 2.0f * PI * (i + 1) / MAJOR_SEGMENTS;
+        const float u0  = 2.0f * PI * i / MAJOR_SEGMENTS;
+        const float u1  = 2.0f * PI * (i + 1) / MAJOR_SEGMENTS;
+        const float uf0 = static_cast<float>(i)     / MAJOR_SEGMENTS;
+        const float uf1 = static_cast<float>(i + 1) / MAJOR_SEGMENTS;
         for (uint32_t j = 0; j < MINOR_SEGMENTS; ++j) {
-            const float v0 = 2.0f * PI * j / MINOR_SEGMENTS;
-            const float v1 = 2.0f * PI * (j + 1) / MINOR_SEGMENTS;
-            
-            Vertex a1 = makeVertex(u0, v0, proc_color_center, proc_color_edge, proc_color_mode);
-            Vertex b1 = makeVertex(u1, v0, proc_color_center, proc_color_edge, proc_color_mode);
-            Vertex c1 = makeVertex(u1, v1, proc_color_center, proc_color_edge, proc_color_mode);
-            Vertex d1 = makeVertex(u0, v1, proc_color_center, proc_color_edge, proc_color_mode);
-            vertices_dynamic.insert(vertices_dynamic.end(), {a1, b1, c1, a1, c1, d1});
+            const float v0  = 2.0f * PI * j / MINOR_SEGMENTS;
+            const float v1  = 2.0f * PI * (j + 1) / MINOR_SEGMENTS;
+            const float vf0 = static_cast<float>(j)     / MINOR_SEGMENTS;
+            const float vf1 = static_cast<float>(j + 1) / MINOR_SEGMENTS;
 
-            Vertex a2 = makeVertex(u0, v0, static_color_center, static_color_edge, proc_color_mode);
-            Vertex b2 = makeVertex(u1, v0, static_color_center, static_color_edge, proc_color_mode);
-            Vertex c2 = makeVertex(u1, v1, static_color_center, static_color_edge, proc_color_mode);
-            Vertex d2 = makeVertex(u0, v1, static_color_center, static_color_edge, proc_color_mode);
-            vertices_static.insert(vertices_static.end(), {a2, b2, c2, a2, c2, d2});
+            const uint32_t base = static_cast<uint32_t>(vertices_dynamic.size());
+
+            vertices_dynamic.push_back(makeVertex(u0, v0, uf0, vf0, proc_color_center,   proc_color_edge,   proc_color_mode));
+            vertices_dynamic.push_back(makeVertex(u1, v0, uf1, vf0, proc_color_center,   proc_color_edge,   proc_color_mode));
+            vertices_dynamic.push_back(makeVertex(u1, v1, uf1, vf1, proc_color_center,   proc_color_edge,   proc_color_mode));
+            vertices_dynamic.push_back(makeVertex(u0, v1, uf0, vf1, proc_color_center,   proc_color_edge,   proc_color_mode));
+
+            vertices_static.push_back(makeVertex(u0, v0, uf0, vf0, static_color_center, static_color_edge, proc_color_mode));
+            vertices_static.push_back(makeVertex(u1, v0, uf1, vf0, static_color_center, static_color_edge, proc_color_mode));
+            vertices_static.push_back(makeVertex(u1, v1, uf1, vf1, static_color_center, static_color_edge, proc_color_mode));
+            vertices_static.push_back(makeVertex(u0, v1, uf0, vf1, static_color_center, static_color_edge, proc_color_mode));
+
+            indices.push_back(base + 0); indices.push_back(base + 1); indices.push_back(base + 2);
+            indices.push_back(base + 0); indices.push_back(base + 2); indices.push_back(base + 3);
         }
     }
     
     vertex_count = static_cast<uint32_t>(vertices_dynamic.size());
+    index_count = static_cast<uint32_t>(indices.size());   // ← новая глобальная переменная
+
     auto& ctx = graphics::internal::context;
 
-    if (!vertex_buffer) {
-        VkBufferCreateInfo bufferInfo{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
-        bufferInfo.size = vertices_dynamic.size() * sizeof(Vertex);
-        bufferInfo.usage = VK_BUFFER_USAGE_VERTEX_BUFFER_BIT;
-        bufferInfo.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-        VmaAllocationCreateInfo allocInfo{};
-        allocInfo.usage = VMA_MEMORY_USAGE_CPU_TO_GPU;
-        
-        vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo, &vertex_buffer, &vertex_allocation, nullptr);
-        vmaCreateBuffer(ctx.allocator, &bufferInfo, &allocInfo, &vertex_buffer_static, &vertex_allocation_static, nullptr);
-    }
+    if (vertex_buffer)        { vmaDestroyBuffer(ctx.allocator, vertex_buffer, vertex_allocation);               vertex_buffer = VK_NULL_HANDLE; vertex_allocation = VK_NULL_HANDLE; }
+    if (vertex_buffer_static) { vmaDestroyBuffer(ctx.allocator, vertex_buffer_static, vertex_allocation_static); vertex_buffer_static = VK_NULL_HANDLE; vertex_allocation_static = VK_NULL_HANDLE; }
+    if (index_buffer)         { vmaDestroyBuffer(ctx.allocator, index_buffer, index_allocation);                 index_buffer = VK_NULL_HANDLE; index_allocation = VK_NULL_HANDLE; }
+    if (index_buffer_static)  { vmaDestroyBuffer(ctx.allocator, index_buffer_static, index_allocation_static);   index_buffer_static = VK_NULL_HANDLE; index_allocation_static = VK_NULL_HANDLE; }
 
-    void* mapped = nullptr;
-    vmaMapMemory(ctx.allocator, vertex_allocation, &mapped);
-    std::memcpy(mapped, vertices_dynamic.data(), vertices_dynamic.size() * sizeof(Vertex));
-    vmaUnmapMemory(ctx.allocator, vertex_allocation);
-
-    vmaMapMemory(ctx.allocator, vertex_allocation_static, &mapped);
-    std::memcpy(mapped, vertices_static.data(), vertices_static.size() * sizeof(Vertex));
-    vmaUnmapMemory(ctx.allocator, vertex_allocation_static);
+    if (!createDeviceLocalBuffer(vertices_dynamic.data(),
+                                 vertices_dynamic.size() * sizeof(Vertex),
+                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                 vertex_buffer, vertex_allocation)) return false;
+    if (!createDeviceLocalBuffer(vertices_static.data(),
+                                 vertices_static.size() * sizeof(Vertex),
+                                 VK_BUFFER_USAGE_VERTEX_BUFFER_BIT,
+                                 vertex_buffer_static, vertex_allocation_static)) return false;
+    if (!createDeviceLocalBuffer(indices.data(),
+                                 indices.size() * sizeof(uint32_t),
+                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                 index_buffer, index_allocation)) return false;
+    if (!createDeviceLocalBuffer(indices.data(),
+                                 indices.size() * sizeof(uint32_t),
+                                 VK_BUFFER_USAGE_INDEX_BUFFER_BIT,
+                                 index_buffer_static, index_allocation_static)) return false;
 
     return true;
 }
@@ -774,7 +888,6 @@ bool createGizmoPipeline() {
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1; vertexInput.pVertexBindingDescriptions = &binding;
     vertexInput.vertexAttributeDescriptionCount = 3; vertexInput.pVertexAttributeDescriptions = attributes;
-
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_LINE_LIST;
 
@@ -824,10 +937,16 @@ bool createPipeline() {
     fragment_shader = createShader("shaders/torus.frag.spv");
     if (!vertex_shader || !fragment_shader) return false;
 
+    VkPushConstantRange pushRange{};
+    pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+    pushRange.offset = 0;
+    pushRange.size = sizeof(int) + sizeof(float) * 3;
     VkDescriptorSetLayout setLayouts[] = {scene_descriptor_set_layout, model_descriptor_set_layout};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
     layoutInfo.setLayoutCount = 2;
     layoutInfo.pSetLayouts = setLayouts;
+    layoutInfo.pushConstantRangeCount = 1;
+    layoutInfo.pPushConstantRanges = &pushRange;
     if (vkCreatePipelineLayout(ctx.device, &layoutInfo, nullptr, &pipeline_layout) != VK_SUCCESS) return false;
 
     VkPipelineShaderStageCreateInfo stages[2]{};
@@ -837,14 +956,15 @@ bool createPipeline() {
     stages[1].stage = VK_SHADER_STAGE_FRAGMENT_BIT; stages[1].module = fragment_shader; stages[1].pName = "main";
 
     VkVertexInputBindingDescription binding{0, sizeof(Vertex), VK_VERTEX_INPUT_RATE_VERTEX};
-    VkVertexInputAttributeDescription attributes[3] = {
+    VkVertexInputAttributeDescription attributes[4] = {
         {0, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, position))},
         {1, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, color))},
-        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))}
+        {2, 0, VK_FORMAT_R32G32B32_SFLOAT, static_cast<uint32_t>(offsetof(Vertex, normal))},
+        {3, 0, VK_FORMAT_R32G32_SFLOAT,    static_cast<uint32_t>(offsetof(Vertex, texCoord))},
     };
     VkPipelineVertexInputStateCreateInfo vertexInput{VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO};
     vertexInput.vertexBindingDescriptionCount = 1; vertexInput.pVertexBindingDescriptions = &binding;
-    vertexInput.vertexAttributeDescriptionCount = 3; vertexInput.pVertexAttributeDescriptions = attributes;
+    vertexInput.vertexAttributeDescriptionCount = 4; vertexInput.pVertexAttributeDescriptions = attributes;
     VkPipelineInputAssemblyStateCreateInfo assembly{VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO};
     assembly.topology = VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
     VkPipelineViewportStateCreateInfo viewport{VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO};
@@ -920,6 +1040,10 @@ void shutdown() {
     if (gizmo_fragment_shader) vkDestroyShaderModule(ctx.device, gizmo_fragment_shader, nullptr);
     if (cube_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cube_vertex_buffer, cube_vertex_allocation);
     if (cone_vertex_buffer) vmaDestroyBuffer(ctx.allocator, cone_vertex_buffer, cone_vertex_allocation);
+    if (index_buffer)        vmaDestroyBuffer(ctx.allocator, index_buffer, index_allocation);
+    if (index_buffer_static) vmaDestroyBuffer(ctx.allocator, index_buffer_static, index_allocation_static);
+    if (cube_index_buffer)   vmaDestroyBuffer(ctx.allocator, cube_index_buffer, cube_index_allocation);
+    if (cone_index_buffer)   vmaDestroyBuffer(ctx.allocator, cone_index_buffer, cone_index_allocation);
 }
 
 void update(double time) {
@@ -996,6 +1120,8 @@ void update(double time) {
         }
         ImGui::TextWrapped("Note: Final color = Tint * VertexColor");
     }
+    ImGui::Separator();
+ImGui::Combo("UV debug", &uv_debug_mode, "Off\0Show UV\0");
     ImGui::Separator();
     ImGui::Checkbox("Animate", &animation);
     ImGui::SliderFloat("Animation speed", &animation_speed, 0.0f, 3.0f);
@@ -1394,28 +1520,43 @@ void render(const graphics::internal::FrameData& fd) {
     vkCmdSetViewport(cmd, 0, 1, &vp);
     vkCmdSetScissor(cmd, 0, 1, &scissor);
     vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline);
+
     if (sceneReady && modelReady && pointLightsReady && spotLightsReady) {
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 0, 1, &scene_descriptor_set, 0, nullptr);
 
         VkDeviceSize offset = 0;
+
+        // UV-debug push для основного пайплайна (один раз, наследуется обоими торусами)
+        struct UVDebugPush { int mode; float pad[3]; } uvPush{};
+        uvPush.mode = uv_debug_mode;
+
+        // первый (динамический) торус
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[0], 0, nullptr);
+        vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
+                           0, sizeof(uvPush), &uvPush);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
-        vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+        vkCmdBindIndexBuffer(cmd, index_buffer, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
 
+        // второй (статический) торус
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[1], 0, nullptr);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
-        vkCmdDraw(cmd, vertex_count, 1, 0, 0);
+        vkCmdBindIndexBuffer(cmd, index_buffer_static, 0, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
     }
+
     if (show_light_gizmos) {
         vkCmdBindPipeline(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, gizmo_pipeline);
 
         VkDeviceSize offset = 0;
         struct PushData { float mvp[16]; float color[4]; } push{};
 
+        // кубы (point lights) — индексированный draw
         vkCmdBindVertexBuffers(cmd, 0, 1, &cube_vertex_buffer, &offset);
+        vkCmdBindIndexBuffer(cmd, cube_index_buffer, 0, VK_INDEX_TYPE_UINT32);
         for (const auto& pl : point_lights) {
             Mat4 m = translation(pl.position[0], pl.position[1], pl.position[2]);
             Mat4 mvp = multiply(proj, multiply(view, m));
@@ -1426,10 +1567,12 @@ void render(const graphics::internal::FrameData& fd) {
             push.color[3] = 1.0f;
             vkCmdPushConstants(cmd, gizmo_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                             0, sizeof(push), &push);
-            vkCmdDraw(cmd, cube_vertex_count, 1, 0, 0);
+            vkCmdDrawIndexed(cmd, cube_index_count, 1, 0, 0, 0);
         }
 
+        // конусы (spot lights) — индексированный draw
         vkCmdBindVertexBuffers(cmd, 0, 1, &cone_vertex_buffer, &offset);
+        vkCmdBindIndexBuffer(cmd, cone_index_buffer, 0, VK_INDEX_TYPE_UINT32);
         for (const auto& sl : spot_lights) {
             const float length = 2.0f;
             float outerAngle = std::acos(std::clamp(sl.angles[1], -1.0f, 1.0f));
@@ -1466,11 +1609,10 @@ void render(const graphics::internal::FrameData& fd) {
             push.color[0] = 1.0f; push.color[1] = 1.0f; push.color[2] = 1.0f; push.color[3] = 1.0f;
             vkCmdPushConstants(cmd, gizmo_pipeline_layout, VK_SHADER_STAGE_VERTEX_BIT,
                             0, sizeof(push), &push);
-            vkCmdDraw(cmd, cone_vertex_count, 1, 0, 0);
+            vkCmdDrawIndexed(cmd, cone_index_count, 1, 0, 0, 0);
         }
     }
     vkCmdEndRenderPass(cmd);
     vkEndCommandBuffer(cmd);
 }
-
 } // namespace application
