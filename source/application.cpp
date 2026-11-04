@@ -28,6 +28,17 @@ struct Vertex {
     float color[3];
     float normal[3];
 };
+
+struct Texture {
+    VkImage       image = VK_NULL_HANDLE;
+    VmaAllocation allocation = VK_NULL_HANDLE;
+    VkImageView   view = VK_NULL_HANDLE;
+    VkSampler     sampler = VK_NULL_HANDLE;
+};
+
+std::vector<Texture> textures;
+int selected_material[2] = {0, 0};
+
 struct SceneData {
     float view[16];
     float proj[16];
@@ -778,7 +789,7 @@ bool createGizmoPipeline() {
     raster.polygonMode = VK_POLYGON_MODE_FILL;
     raster.cullMode = VK_CULL_MODE_NONE;
     raster.frontFace = VK_FRONT_FACE_COUNTER_CLOCKWISE;
-    raster.lineWidth = 2.0f;
+    raster.lineWidth = 1.0f;
 
     VkPipelineMultisampleStateCreateInfo ms{VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO};
     ms.rasterizationSamples = VK_SAMPLE_COUNT_1_BIT;

@@ -659,6 +659,34 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	const VkCommandPoolCreateInfo staging_pool_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO,
+		.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT |
+				VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,
+		.queueFamilyIndex = context.graphics_queue_index,
+	};
+
+	if (vkCreateCommandPool(context.device, &staging_pool_info, nullptr,
+							&context.staging_command_pool) != VK_SUCCESS) {
+		std::cerr << "Failed to create staging command pool\n";
+		return false;
+	}
+
+	const VkCommandBufferAllocateInfo staging_cb_info = {
+		.sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO,
+		.commandPool = context.staging_command_pool,
+		.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY,
+		.commandBufferCount = 1,
+	};
+
+	if (vkAllocateCommandBuffers(context.device, &staging_cb_info,
+								&context.staging_command_buffer) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate staging command buffer\n";
+		return false;
+	}
+
+	std::cout << "staging pool created\n";
+
 	if (!initializeImGUI()) {
 		std::cerr << "Failed to initialize ImGUI Vulkan rendering backend\n";
 		return false;
@@ -679,6 +707,11 @@ void shutdown() {
 	vkDestroyRenderPass(context.device, vk_imgui_render_pass, nullptr);
 	vkDestroyDescriptorPool(context.device, vk_imgui_descriptor_pool, nullptr);
 
+	if (context.staging_command_pool) {
+		vkDestroyCommandPool(context.device, context.staging_command_pool, nullptr);
+		context.staging_command_pool = VK_NULL_HANDLE;
+		context.staging_command_buffer = VK_NULL_HANDLE;
+	}
 	vkDestroyCommandPool(context.device, vk_command_pool, nullptr);
 
 	vkDestroyFence(context.device, vk_fence_frame_in_flight, nullptr);
@@ -794,6 +827,43 @@ void submitAndPresent() {
 		std::cerr << "Failed to present Vulkan swapchain image: "
 				<< result << "\n";
 	}
+}
+
+bool beginStagingCommand() {
+    if (!context.staging_command_pool || !context.staging_command_buffer) {
+        std::cerr << "Staging command buffer not initialized\n";
+        return false;
+    }
+    vkResetCommandBuffer(context.staging_command_buffer, 0);
+
+    const VkCommandBufferBeginInfo begin = {
+        .sType = VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO,
+        .flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT,
+    };
+    if (vkBeginCommandBuffer(context.staging_command_buffer, &begin) != VK_SUCCESS) {
+        std::cerr << "Failed to begin staging command buffer\n";
+        return false;
+    }
+    return true;
+}
+
+bool endStagingCommandAndSubmit() {
+    if (vkEndCommandBuffer(context.staging_command_buffer) != VK_SUCCESS) {
+        std::cerr << "Failed to end staging command buffer\n";
+        return false;
+    }
+
+    const VkSubmitInfo submit = {
+        .sType = VK_STRUCTURE_TYPE_SUBMIT_INFO,
+        .commandBufferCount = 1,
+        .pCommandBuffers = &context.staging_command_buffer,
+    };
+    if (vkQueueSubmit(context.graphics_queue, 1, &submit, VK_NULL_HANDLE) != VK_SUCCESS) {
+        std::cerr << "Failed to submit staging command buffer\n";
+        return false;
+    }
+    vkQueueWaitIdle(context.graphics_queue);
+    return true;
 }
 
 } // namespace graphics::internal

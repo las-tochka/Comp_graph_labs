@@ -23,6 +23,9 @@ struct Context {
 	VkExtent2D swapchain_extent;
 
 	VkRenderPass render_pass;
+
+	VkCommandPool   staging_command_pool = VK_NULL_HANDLE;
+    VkCommandBuffer staging_command_buffer = VK_NULL_HANDLE;
 };
 
 struct FrameData {
@@ -40,4 +43,6 @@ void resize(uint32_t width, uint32_t height);
 FrameData prepare();
 void submitAndPresent();
 
+bool beginStagingCommand();
+bool endStagingCommandAndSubmit();
 } // namespace graphics::internal
