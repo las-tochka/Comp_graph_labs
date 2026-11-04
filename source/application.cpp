@@ -12,6 +12,8 @@
 #include <fstream>
 #include <iostream>
 #include <vector>
+#define STB_IMAGE_IMPLEMENTATION
+#include <stb_image.h>
 
 // cmake -S . -B build-vs -G "Visual Studio 17 2022" -A x64
 // cmake --build build-vs --config Debug --parallel 4
@@ -39,6 +41,12 @@ struct Texture {
 
 std::vector<Texture> textures;
 int selected_material[2] = {0, 0};
+
+std::vector<const char*> texture_paths;
+std::vector<std::string> texture_names;
+VkDescriptorSetLayout material_descriptor_set_layout = VK_NULL_HANDLE;
+std::vector<VkDescriptorSet> material_descriptor_sets;
+Texture black_texture;  
 
 struct SceneData {
     float view[16];
@@ -84,6 +92,7 @@ VkDeviceSize uniform_buffer_stride = 0;
 VkDescriptorSetLayout descriptor_set_layout = VK_NULL_HANDLE;
 VkDescriptorPool descriptor_pool = VK_NULL_HANDLE;
 VkDescriptorSet descriptor_sets[2]{};
+VkDescriptorPool material_descriptor_pool = VK_NULL_HANDLE;
 VkPipelineLayout pipeline_layout = VK_NULL_HANDLE;
 VkPipeline pipeline = VK_NULL_HANDLE;
 VkShaderModule vertex_shader = VK_NULL_HANDLE;
@@ -417,6 +426,287 @@ static bool createDeviceLocalBuffer(const void* data, VkDeviceSize size,
     vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
     return true;
 }
+
+static bool createTextureFromFile(const char* path, Texture& out) {
+    auto& ctx = graphics::internal::context;
+
+    int w = 0, h = 0, channels = 0;
+    stbi_uc* pixels = stbi_load(path, &w, &h, &channels, STBI_rgb_alpha);
+    if (!pixels) {
+        std::cerr << "Failed to load texture: " << path
+                  << " (" << stbi_failure_reason() << ")\n";
+        return false;
+    }
+    const VkDeviceSize image_size = static_cast<VkDeviceSize>(w) * h * 4;
+
+    VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    staging_info.size = image_size;
+    staging_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    staging_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo staging_alloc{};
+    staging_alloc.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    VmaAllocation staging_allocation = VK_NULL_HANDLE;
+    if (vmaCreateBuffer(ctx.allocator, &staging_info, &staging_alloc,
+                        &staging_buffer, &staging_allocation, nullptr) != VK_SUCCESS) {
+        stbi_image_free(pixels);
+        return false;
+    }
+    void* mapped = nullptr;
+    vmaMapMemory(ctx.allocator, staging_allocation, &mapped);
+    std::memcpy(mapped, pixels, static_cast<size_t>(image_size));
+    vmaUnmapMemory(ctx.allocator, staging_allocation);
+    stbi_image_free(pixels);
+
+    VkImageCreateInfo img_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.extent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    img_info.mipLevels = 1;
+    img_info.arrayLayers = 1;
+    img_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo img_alloc{};
+    img_alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    if (vmaCreateImage(ctx.allocator, &img_info, &img_alloc,
+                       &out.image, &out.allocation, nullptr) != VK_SUCCESS) {
+        vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+        return false;
+    }
+
+    if (!graphics::internal::beginStagingCommand()) {
+        vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+        vmaDestroyImage(ctx.allocator, out.image, out.allocation);
+        return false;
+    }
+    VkCommandBuffer cmd = ctx.staging_command_buffer;
+
+    VkImageMemoryBarrier to_dst{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    to_dst.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    to_dst.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_dst.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    to_dst.image = out.image;
+    to_dst.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    to_dst.srcAccessMask = 0;
+    to_dst.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_dst);
+
+    VkBufferImageCopy region{};
+    region.bufferOffset = 0;
+    region.bufferRowLength = 0;
+    region.bufferImageHeight = 0;
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageOffset = {0, 0, 0};
+    region.imageExtent = {static_cast<uint32_t>(w), static_cast<uint32_t>(h), 1};
+    vkCmdCopyBufferToImage(cmd, staging_buffer, out.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    VkImageMemoryBarrier to_shader = to_dst;
+    to_shader.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    to_shader.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    to_shader.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    to_shader.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd,
+        VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+        0, 0, nullptr, 0, nullptr, 1, &to_shader);
+
+    if (!graphics::internal::endStagingCommandAndSubmit()) {
+        vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+        vmaDestroyImage(ctx.allocator, out.image, out.allocation);
+        return false;
+    }
+    vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = out.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    if (vkCreateImageView(ctx.device, &view_info, nullptr, &out.view) != VK_SUCCESS) {
+        vmaDestroyImage(ctx.allocator, out.image, out.allocation);
+        return false;
+    }
+
+    VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sampler_info.magFilter = VK_FILTER_LINEAR;
+    sampler_info.minFilter = VK_FILTER_LINEAR;
+    sampler_info.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST;
+    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler_info.maxLod = 0.0f;
+    if (vkCreateSampler(ctx.device, &sampler_info, nullptr, &out.sampler) != VK_SUCCESS) {
+        vkDestroyImageView(ctx.device, out.view, nullptr);
+        vmaDestroyImage(ctx.allocator, out.image, out.allocation);
+        return false;
+    }
+    std::cout << "Loaded texture: " << path << " (" << w << "x" << h << ")\n";
+    return true;
+}
+
+static bool createBlackTexture(Texture& out) {
+    auto& ctx = graphics::internal::context;
+    uint32_t black = 0xFF000000u;  // RGBA8: A=255, RGB=0
+
+    VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    staging_info.size = sizeof(black);
+    staging_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    VmaAllocationCreateInfo staging_alloc{};
+    staging_alloc.usage = VMA_MEMORY_USAGE_CPU_ONLY;
+    VkBuffer staging_buffer = VK_NULL_HANDLE;
+    VmaAllocation staging_allocation = VK_NULL_HANDLE;
+    vmaCreateBuffer(ctx.allocator, &staging_info, &staging_alloc,
+                    &staging_buffer, &staging_allocation, nullptr);
+    void* mapped = nullptr;
+    vmaMapMemory(ctx.allocator, staging_allocation, &mapped);
+    std::memcpy(mapped, &black, sizeof(black));
+    vmaUnmapMemory(ctx.allocator, staging_allocation);
+
+    VkImageCreateInfo img_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
+    img_info.imageType = VK_IMAGE_TYPE_2D;
+    img_info.extent = {1, 1, 1};
+    img_info.mipLevels = 1;
+    img_info.arrayLayers = 1;
+    img_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    img_info.tiling = VK_IMAGE_TILING_OPTIMAL;
+    img_info.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    img_info.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_SAMPLED_BIT;
+    img_info.samples = VK_SAMPLE_COUNT_1_BIT;
+    img_info.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    VmaAllocationCreateInfo img_alloc{};
+    img_alloc.usage = VMA_MEMORY_USAGE_GPU_ONLY;
+    vmaCreateImage(ctx.allocator, &img_info, &img_alloc,
+                   &out.image, &out.allocation, nullptr);
+
+    graphics::internal::beginStagingCommand();
+    VkCommandBuffer cmd = ctx.staging_command_buffer;
+
+    VkImageMemoryBarrier b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = out.image;
+    b.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    b.srcAccessMask = 0;
+    b.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                         VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &b);
+
+    VkBufferImageCopy region{};
+    region.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+    region.imageExtent = {1, 1, 1};
+    vkCmdCopyBufferToImage(cmd, staging_buffer, out.image,
+                           VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &region);
+
+    b.oldLayout = VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL;
+    b.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    b.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    b.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+    vkCmdPipelineBarrier(cmd, VK_PIPELINE_STAGE_TRANSFER_BIT,
+                         VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, 0,
+                         0, nullptr, 0, nullptr, 1, &b);
+    graphics::internal::endStagingCommandAndSubmit();
+    vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
+
+    VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
+    view_info.image = out.image;
+    view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
+    view_info.format = VK_FORMAT_R8G8B8A8_UNORM;
+    view_info.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 1, 0, 1};
+    vkCreateImageView(ctx.device, &view_info, nullptr, &out.view);
+
+    VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
+    sampler_info.magFilter = VK_FILTER_LINEAR;
+    sampler_info.minFilter = VK_FILTER_LINEAR;
+    sampler_info.addressModeU = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler_info.addressModeV = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    sampler_info.addressModeW = VK_SAMPLER_ADDRESS_MODE_REPEAT;
+    vkCreateSampler(ctx.device, &sampler_info, nullptr, &out.sampler);
+    return true;
+}
+
+static bool createMaterialDescriptors() {
+    auto& ctx = graphics::internal::context;
+
+    // 1) set layout: 1 binding, combined image sampler
+    VkDescriptorSetLayoutBinding binding{};
+    binding.binding = 0;
+    binding.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    binding.descriptorCount = 1;
+    binding.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
+
+    VkDescriptorSetLayoutCreateInfo layout_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    layout_info.bindingCount = 1;
+    layout_info.pBindings = &binding;
+    if (vkCreateDescriptorSetLayout(ctx.device, &layout_info, nullptr,
+                                    &material_descriptor_set_layout) != VK_SUCCESS) {
+        std::cerr << "Failed to create material descriptor set layout\n";
+        return false;
+    }
+
+    // 2) расширяем существующий descriptor_pool
+    const uint32_t n = static_cast<uint32_t>(textures.size());
+    VkDescriptorPoolSize pool_size{};
+    pool_size.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+    pool_size.descriptorCount = n;
+    VkDescriptorPoolCreateInfo pool_info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool_info.maxSets = n;
+    pool_info.poolSizeCount = 1;
+    pool_info.pPoolSizes = &pool_size;
+    // ВАЖНО: descriptor_pool уже создан с UNIFORM/STORAGE. Если он создан с флагом
+    // VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT — можно пересоздать и 
+    // переаллоцировать все сеты. Проще: СРАЗУ создать pool с учётом COMBINED_IMAGE_SAMPLER,
+    // но у вас в createSceneDescriptors pool создаётся один раз. Тогда сейчас
+    // нужно расширить pool: либо пересоздать его (пересоздаст сеты), либо 
+    // завести отдельный pool для materials. Проще — отдельный pool.
+    VkDescriptorPool material_pool = VK_NULL_HANDLE;
+    if (vkCreateDescriptorPool(ctx.device, &pool_info, nullptr, &material_pool) != VK_SUCCESS) {
+        std::cerr << "Failed to create material descriptor pool\n";
+        return false;
+    }
+
+    // 3) аллоцируем N сетов
+    std::vector<VkDescriptorSetLayout> layouts(n, material_descriptor_set_layout);
+    VkDescriptorSetAllocateInfo alloc_info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    alloc_info.descriptorPool = material_pool;
+    alloc_info.descriptorSetCount = n;
+    alloc_info.pSetLayouts = layouts.data();
+    material_descriptor_sets.resize(n);
+    if (vkAllocateDescriptorSets(ctx.device, &alloc_info,
+                                 material_descriptor_sets.data()) != VK_SUCCESS) {
+        std::cerr << "Failed to allocate material descriptor sets\n";
+        return false;
+    }
+
+    // 4) пишем в каждый сет свою текстуру
+    for (uint32_t i = 0; i < n; ++i) {
+        VkDescriptorImageInfo img_info{};
+        img_info.sampler = textures[i].sampler;
+        img_info.imageView = textures[i].view;
+        img_info.imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+
+        VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+        write.dstSet = material_descriptor_sets[i];
+        write.dstBinding = 0;
+        write.descriptorCount = 1;
+        write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+        write.pImageInfo = &img_info;
+        vkUpdateDescriptorSets(ctx.device, 1, &write, 0, nullptr);
+    }
+
+    // сохраняем pool, чтобы потом разрушить — используем поле или глобал
+    material_descriptor_pool = material_pool;
+    return true;
+}
+
 bool createCubeGeometry() {
     auto& ctx = graphics::internal::context;
     const float s = 0.5f;
@@ -952,9 +1242,9 @@ bool createPipeline() {
     pushRange.stageFlags = VK_SHADER_STAGE_FRAGMENT_BIT;
     pushRange.offset = 0;
     pushRange.size = sizeof(int) + sizeof(float) * 3;
-    VkDescriptorSetLayout setLayouts[] = {scene_descriptor_set_layout, model_descriptor_set_layout};
+    VkDescriptorSetLayout setLayouts[] = {scene_descriptor_set_layout, model_descriptor_set_layout, material_descriptor_set_layout};
     VkPipelineLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
-    layoutInfo.setLayoutCount = 2;
+    layoutInfo.setLayoutCount = 3;
     layoutInfo.pSetLayouts = setLayouts;
     layoutInfo.pushConstantRangeCount = 1;
     layoutInfo.pPushConstantRanges = &pushRange;
@@ -1007,6 +1297,33 @@ bool createPipeline() {
 
 bool initialize() {
     if (!createTorus()) { std::cerr << "Failed to create torus vertex buffer\n"; return false; }
+    if (!createBlackTexture(black_texture)) { shutdown(); return false; }
+    textures.clear();
+    texture_names.clear();
+    texture_paths.clear();
+    const char* paths[] = { "textures/owl.png", "textures/sea.png", "textures/sky.jpg" };
+    for (const char* p : paths) {
+        Texture t{};
+        if (!createTextureFromFile(p, t)) {
+            std::cerr << "Skipping texture " << p << "\n";
+            continue;
+        }
+        textures.push_back(t);
+        texture_paths.push_back(p);
+        // имя для Combo — можно взять basename без расширения
+        std::string name(p);
+        size_t slash = name.find_last_of("/\\");
+        if (slash != std::string::npos) name = name.substr(slash + 1);
+        size_t dot = name.find_last_of('.');
+        if (dot != std::string::npos) name = name.substr(0, dot);
+        texture_names.push_back(name);
+    }
+    if (textures.empty()) {
+        std::cerr << "No textures loaded; falling back to black\n";
+        textures.push_back(black_texture);
+        texture_names.push_back("black");
+    }
+    if (!createMaterialDescriptors()) { shutdown(); return false; }
     if (!createPointLightsBuffer()) { shutdown(); return false; }
     if (!createSpotLightsBuffer())  { shutdown(); return false; }
     if (!createSceneDescriptors()) {
@@ -1055,9 +1372,28 @@ void shutdown() {
     if (index_buffer_static) vmaDestroyBuffer(ctx.allocator, index_buffer_static, index_allocation_static);
     if (cube_index_buffer)   vmaDestroyBuffer(ctx.allocator, cube_index_buffer, cube_index_allocation);
     if (cone_index_buffer)   vmaDestroyBuffer(ctx.allocator, cone_index_buffer, cone_index_allocation);
+    if (material_descriptor_pool) {
+        vkDestroyDescriptorPool(ctx.device, material_descriptor_pool, nullptr);
+    }
+    if (material_descriptor_set_layout) {
+        vkDestroyDescriptorSetLayout(ctx.device, material_descriptor_set_layout, nullptr);
+    }
+    // текстуры
+    for (auto& t : textures) {
+        if (t.sampler) vkDestroySampler(ctx.device, t.sampler, nullptr);
+        if (t.view)    vkDestroyImageView(ctx.device, t.view, nullptr);
+        if (t.image)   vmaDestroyImage(ctx.allocator, t.image, t.allocation);
+    }
+    textures.clear();
+    // black texture (если она не вошла в textures — например, textures.size()==0 fallback)
+    if (black_texture.sampler) vkDestroySampler(ctx.device, black_texture.sampler, nullptr);
+    if (black_texture.view)    vkDestroyImageView(ctx.device, black_texture.view, nullptr);
+    if (black_texture.image)   vmaDestroyImage(ctx.allocator, black_texture.image, black_texture.allocation);
 }
 
 void update(double time) {
+    if (selected_material[0] < 0 || selected_material[0] >= (int)textures.size()) selected_material[0] = 0;
+    if (selected_material[1] < 0 || selected_material[1] >= (int)textures.size()) selected_material[1] = 0;
     if (previous_time == 0.0) previous_time = time;
     float delta = static_cast<float>(std::clamp(time - previous_time, 0.0, 0.1));
     previous_time = time;
@@ -1132,7 +1468,17 @@ void update(double time) {
         ImGui::TextWrapped("Note: Final color = Tint * VertexColor");
     }
     ImGui::Separator();
-ImGui::Combo("UV debug", &uv_debug_mode, "Off\0Show UV\0");
+    ImGui::Text("Materials");
+    const char* names[32] = {};
+    for (size_t i = 0; i < texture_names.size() && i < 32; ++i) names[i] = texture_names[i].c_str();
+    if (ImGui::Combo("Material (dynamic)", &selected_material[0], names, (int)texture_names.size())) {
+        // клампим на всякий случай
+    }
+    if (ImGui::Combo("Material (static)", &selected_material[1], names, (int)texture_names.size())) {
+        // клампим
+    }
+    ImGui::Separator();
+    ImGui::Combo("UV debug", &uv_debug_mode, "Off\0Show UV\0");
     ImGui::Separator();
     ImGui::Checkbox("Animate", &animation);
     ImGui::SliderFloat("Animation speed", &animation_speed, 0.0f, 3.0f);
@@ -1538,22 +1884,32 @@ void render(const graphics::internal::FrameData& fd) {
 
         VkDeviceSize offset = 0;
 
-        // UV-debug push для основного пайплайна (один раз, наследуется обоими торусами)
+        // UV-debug push (наследуется обоими торусами)
         struct UVDebugPush { int mode; float pad[3]; } uvPush{};
         uvPush.mode = uv_debug_mode;
 
-        // первый (динамический) торус
+        // ---- первый (динамический) торус ----
+        // set 1: model UBO
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[0], 0, nullptr);
+        // set 2: material (текстура)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                2, 1, &material_descriptor_sets[selected_material[0]], 0, nullptr);
+
         vkCmdPushConstants(cmd, pipeline_layout, VK_SHADER_STAGE_FRAGMENT_BIT,
-                           0, sizeof(uvPush), &uvPush);
+                        0, sizeof(uvPush), &uvPush);
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer, &offset);
         vkCmdBindIndexBuffer(cmd, index_buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
 
-        // второй (статический) торус
+        // ---- второй (статический) торус ----
+        // set 1: model UBO
         vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
                                 1, 1, &model_descriptor_sets[1], 0, nullptr);
+        // set 2: material (текстура)
+        vkCmdBindDescriptorSets(cmd, VK_PIPELINE_BIND_POINT_GRAPHICS, pipeline_layout,
+                                2, 1, &material_descriptor_sets[selected_material[1]], 0, nullptr);
+
         vkCmdBindVertexBuffers(cmd, 0, 1, &vertex_buffer_static, &offset);
         vkCmdBindIndexBuffer(cmd, index_buffer_static, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);

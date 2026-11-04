@@ -42,6 +42,8 @@ layout(set = 1, binding = 0) uniform ObjectData {
     vec4 specColor;
 } obj;
 
+layout(set = 2, binding = 0) uniform sampler2D albedoTex;
+
 layout(location = 3) in vec2 vTexCoord;
 
 layout(push_constant) uniform UVDebugPush {
@@ -65,12 +67,12 @@ void main() {
     vec3 N = normalize(vWorldNormal);
     vec3 V = normalize(scene.cameraPos.xyz - vWorldPos);
 
-    vec3 color = scene.ambient.rgb * obj.albedo.rgb * vColor;
+    vec3 color = scene.ambient.rgb * texture(albedoTex, vTexCoord).rgb;
 
     vec3 L = normalize(-scene.dirLightDir.xyz);
     vec3 lightColor = scene.dirLightColor.rgb * scene.dirLightColor.a;
     color += blinnPhong(N, V, L, lightColor,
-                        obj.albedo.rgb * vColor,
+                        texture(albedoTex, vTexCoord).rgb,
                         obj.specColor.rgb,
                         obj.specColor.a);
 
@@ -91,7 +93,7 @@ void main() {
 
         vec3 radiance = lightCol * lightInt * atten;
         color += blinnPhong(N, V, L, radiance,
-                            obj.albedo.rgb * vColor,
+                            texture(albedoTex, vTexCoord).rgb,
                             obj.specColor.rgb,
                             obj.specColor.a);
     }
@@ -121,7 +123,7 @@ void main() {
 
         vec3 radiance = spotCol * spotInt * atten * spotFactor;
         color += blinnPhong(N, V, L, radiance,
-                            obj.albedo.rgb * vColor,
+                            texture(albedoTex, vTexCoord).rgb,
                             obj.specColor.rgb,
                             obj.specColor.a);
     }
