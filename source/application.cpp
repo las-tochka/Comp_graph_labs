@@ -445,7 +445,6 @@ static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, 
     auto& ctx = graphics::internal::context;
     const VkDeviceSize image_size = static_cast<VkDeviceSize>(w) * h * 4;
 
-    // 1) staging buffer
     VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     staging_info.size = image_size;
     staging_info.usage = VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
@@ -463,7 +462,6 @@ static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, 
     std::memcpy(mapped, pixels, static_cast<size_t>(image_size));
     vmaUnmapMemory(ctx.allocator, staging_allocation);
 
-    // 2) целевой image
     VkImageCreateInfo img_info{VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO};
     img_info.imageType = VK_IMAGE_TYPE_2D;
     img_info.extent = {w, h, 1};
@@ -483,7 +481,6 @@ static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, 
         return false;
     }
 
-    // 3) transition, copy, transition — через staging command buffer
     if (!graphics::internal::beginStagingCommand()) {
         vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
         vmaDestroyImage(ctx.allocator, out.image, out.allocation);
@@ -530,7 +527,6 @@ static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, 
     }
     vmaDestroyBuffer(ctx.allocator, staging_buffer, staging_allocation);
 
-    // 4) view
     VkImageViewCreateInfo view_info{VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO};
     view_info.image = out.image;
     view_info.viewType = VK_IMAGE_VIEW_TYPE_2D;
@@ -541,7 +537,6 @@ static bool createTextureFromPixels(const void* pixels, uint32_t w, uint32_t h, 
         return false;
     }
 
-    // 5) sampler
     VkSamplerCreateInfo sampler_info{VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO};
     sampler_info.magFilter = VK_FILTER_LINEAR;
     sampler_info.minFilter = VK_FILTER_LINEAR;
@@ -573,7 +568,7 @@ static bool createTextureFromFile(const char* path, Texture& out) {
 
 static bool createBlackTexture(Texture& out) {
     auto& ctx = graphics::internal::context;
-    uint32_t black = 0xFF000000u;  // RGBA8: A=255, RGB=0
+    uint32_t black = 0xFF000000u;
 
     VkBufferCreateInfo staging_info{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     staging_info.size = sizeof(black);
@@ -657,16 +652,14 @@ static bool createBlackTexture(Texture& out) {
 static bool createSpecularTextureFromCPU(uint32_t w, uint32_t h, Texture& out) {
     auto& ctx = graphics::internal::context;
 
-    // белые круглые пятна на чёрном фоне — «где блестит»
     std::vector<uint8_t> pixels(w * h * 4, 0);
     for (uint32_t y = 0; y < h; ++y) {
         for (uint32_t x = 0; x < w; ++x) {
-            float fx = (float)x / w * 8.0f;   // 8 пятен по X
-            float fy = (float)y / h * 8.0f;   // 8 пятен по Y
+            float fx = (float)x / w * 8.0f;
+            float fy = (float)y / h * 8.0f;
             float cx = fx - std::floor(fx) - 0.5f;
             float cy = fy - std::floor(fy) - 0.5f;
             float d2 = cx*cx + cy*cy;
-            // только «ячейки» с чётной суммой — шахматка из пятен
             if ((((int)std::floor(fx) + (int)std::floor(fy)) & 1) == 0) {
                 float v = std::clamp(1.0f - d2 * 4.0f, 0.0f, 1.0f);
                 uint8_t b = static_cast<uint8_t>(v * 255.0f);
@@ -692,8 +685,7 @@ static bool createEmissiveTextureFromPerlin(uint32_t w, uint32_t h, Texture& out
             float fy = (float)y / h * 6.0f;
             // 2 октавы шума Перлина
             float n = stb_perlin_noise3(fx, fy, 0.0f, 0, 0, 0) * 0.5f + 0.5f;
-            n = n * n;  // контраст: больше тёмных участков
-            // «светящиеся» пятна — в тёплом жёлто-оранжевом цвете
+            n = n * n;
             float r = std::clamp(n * 1.2f, 0.0f, 1.0f);
             float g = std::clamp(n * 0.8f, 0.0f, 1.0f);
             float b = std::clamp(n * 0.3f, 0.0f, 1.0f);
@@ -802,13 +794,12 @@ bool createCubeGeometry() {
     // -Z
     setV(20, s, -s, -s, 0, 1); setV(21,-s, -s, -s, 0, 0); setV(22,-s,  s, -s, 1, 0); setV(23, s,  s, -s, 1, 1);
 
-    uint32_t idx[48]; // 8 индексов на грань * 6 граней = 48
+    uint32_t idx[48];
     const uint32_t face_offsets[6] = {0, 4, 8, 12, 16, 20};
     for (int f = 0; f < 6; ++f) {
         uint32_t b = face_offsets[f];
         uint32_t* out = &idx[f * 8];
         
-        // Рисуем 4 ребра квадрата (b+0 -> b+1 -> b+2 -> b+3 -> b+0)
         out[0] = b + 0; out[1] = b + 1;
         out[2] = b + 1; out[3] = b + 2;
         out[4] = b + 2; out[5] = b + 3;
@@ -823,7 +814,7 @@ bool createCubeGeometry() {
                                  cube_index_buffer, cube_index_allocation)) return false;
 
     cube_vertex_count = 24;
-    cube_index_count = 48; // Теперь 48, а не 36
+    cube_index_count = 48;
     return true;
 }
 
@@ -835,16 +826,14 @@ bool createConeGeometry() {
     std::vector<Vertex> verts;
     std::vector<uint32_t> indices;
     verts.reserve(1 + SEGMENTS);
-    indices.reserve(SEGMENTS * 4); // Для LINE_LIST нужно 4 индекса на сектор (2 линии)
+    indices.reserve(SEGMENTS * 4);
 
-    // apex (index 0)
     Vertex apex{};
     apex.position[0] = 0; apex.position[1] = 0; apex.position[2] = 0;
     apex.color[0] = apex.color[1] = apex.color[2] = 1.0f;
     apex.texCoord[0] = 0.5f; apex.texCoord[1] = 0.0f;
     verts.push_back(apex);
 
-    // base ring (indices 1..SEGMENTS)
     for (int i = 0; i < SEGMENTS; ++i) {
         float a = 2.0f * PI * i / SEGMENTS;
         Vertex b{};
@@ -857,16 +846,13 @@ bool createConeGeometry() {
         verts.push_back(b);
     }
 
-    // Индексы для LINE_LIST: рисуем "боковое ребро" и "ребро основания"
     for (int i = 0; i < SEGMENTS; ++i) {
         int i0 = 1 + i;
         int i1 = 1 + ((i + 1) % SEGMENTS);
         
-        // Линия от вершины к основанию (apex -> base_i)
         indices.push_back(0);
         indices.push_back(static_cast<uint32_t>(i0));
         
-        // Линия по основанию (base_i -> base_i+1)
         indices.push_back(static_cast<uint32_t>(i0));
         indices.push_back(static_cast<uint32_t>(i1));
     }
@@ -879,7 +865,7 @@ bool createConeGeometry() {
                                  cone_index_buffer, cone_index_allocation)) return false;
 
     cone_vertex_count = static_cast<uint32_t>(verts.size());
-    cone_index_count  = static_cast<uint32_t>(indices.size()); // Теперь 64, а не 48
+    cone_index_count  = static_cast<uint32_t>(indices.size());
     return true;
 }
 
@@ -988,7 +974,7 @@ bool createTorus() {
     }
     
     vertex_count = static_cast<uint32_t>(vertices_dynamic.size());
-    index_count = static_cast<uint32_t>(indices.size());   // ← новая глобальная переменная
+    index_count = static_cast<uint32_t>(indices.size());
 
     auto& ctx = graphics::internal::context;
 
@@ -1392,7 +1378,6 @@ bool initialize() {
         }
         textures.push_back(t);
         texture_paths.push_back(p);
-        // имя для Combo — можно взять basename без расширения
         std::string name(p);
         size_t slash = name.find_last_of("/\\");
         if (slash != std::string::npos) name = name.substr(slash + 1);
@@ -1476,7 +1461,6 @@ void shutdown() {
     if (material_descriptor_pool) vkDestroyDescriptorPool(ctx.device, material_descriptor_pool, nullptr);
     if (material_descriptor_set_layout) vkDestroyDescriptorSetLayout(ctx.device, material_descriptor_set_layout, nullptr);
 
-    // текстуры альбедо
     for (auto& t : textures) {
         if (t.sampler) vkDestroySampler(ctx.device, t.sampler, nullptr);
         if (t.view)    vkDestroyImageView(ctx.device, t.view, nullptr);
@@ -1484,7 +1468,6 @@ void shutdown() {
     }
     textures.clear();
 
-    // fallback 1x1 чёрная
     if (black_texture.sampler) vkDestroySampler(ctx.device, black_texture.sampler, nullptr);
     if (black_texture.view)    vkDestroyImageView(ctx.device, black_texture.view, nullptr);
     if (black_texture.image)   vmaDestroyImage(ctx.allocator, black_texture.image, black_texture.allocation);
@@ -1585,12 +1568,8 @@ void update(double time) {
     ImGui::Text("Materials");
     const char* names[32] = {};
     for (size_t i = 0; i < texture_names.size() && i < 32; ++i) names[i] = texture_names[i].c_str();
-    if (ImGui::Combo("Material (dynamic)", &selected_material[0], names, (int)texture_names.size())) {
-        // клампим на всякий случай
-    }
-    if (ImGui::Combo("Material (static)", &selected_material[1], names, (int)texture_names.size())) {
-        // клампим
-    }
+    if (ImGui::Combo("Material (dynamic)", &selected_material[0], names, (int)texture_names.size())) {}
+    if (ImGui::Combo("Material (static)", &selected_material[1], names, (int)texture_names.size())) {}
     ImGui::Separator();
     ImGui::Combo("UV debug", &uv_debug_mode, "Off\0Show UV\0");
     ImGui::Separator();
@@ -1998,7 +1977,6 @@ void render(const graphics::internal::FrameData& fd) {
 
         VkDeviceSize offset = 0;
 
-        // ---- первый (динамический) торус ----
         ObjectPushConstants pc0{};
         pc0.useTricky   = tricky_sampling ? 1 : 0;
         pc0.time        = animation_time;
@@ -2015,7 +1993,6 @@ void render(const graphics::internal::FrameData& fd) {
         vkCmdBindIndexBuffer(cmd, index_buffer, 0, VK_INDEX_TYPE_UINT32);
         vkCmdDrawIndexed(cmd, index_count, 1, 0, 0, 0);
 
-        // ---- второй (статический) торус: useTricky = 0 всегда ----
         ObjectPushConstants pc1{};
         pc1.useTricky   = 0;
         pc1.time        = animation_time;
@@ -2039,7 +2016,6 @@ void render(const graphics::internal::FrameData& fd) {
         VkDeviceSize offset = 0;
         struct PushData { float mvp[16]; float color[4]; } push{};
 
-        // кубы (point lights) — индексированный draw
         vkCmdBindVertexBuffers(cmd, 0, 1, &cube_vertex_buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cube_index_buffer, 0, VK_INDEX_TYPE_UINT32);
         for (const auto& pl : point_lights) {
@@ -2055,7 +2031,6 @@ void render(const graphics::internal::FrameData& fd) {
             vkCmdDrawIndexed(cmd, cube_index_count, 1, 0, 0, 0);
         }
 
-        // конусы (spot lights) — индексированный draw
         vkCmdBindVertexBuffers(cmd, 0, 1, &cone_vertex_buffer, &offset);
         vkCmdBindIndexBuffer(cmd, cone_index_buffer, 0, VK_INDEX_TYPE_UINT32);
         for (const auto& sl : spot_lights) {
