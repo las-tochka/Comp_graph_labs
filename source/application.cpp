@@ -683,7 +683,6 @@ static bool createEmissiveTextureFromPerlin(uint32_t w, uint32_t h, Texture& out
         for (uint32_t x = 0; x < w; ++x) {
             float fx = (float)x / w * 6.0f;
             float fy = (float)y / h * 6.0f;
-            // 2 октавы шума Перлина
             float n = stb_perlin_noise3(fx, fy, 0.0f, 0, 0, 0) * 0.5f + 0.5f;
             n = n * n;
             float r = std::clamp(n * 1.2f, 0.0f, 1.0f);
