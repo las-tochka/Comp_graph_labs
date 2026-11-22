@@ -2,6 +2,8 @@
 layout(location = 0) in vec3 vColor;
 layout(location = 1) in vec3 vWorldPos;
 layout(location = 2) in vec3 vWorldNormal;
+layout(location = 4) in vec4 vLightClipPos;
+layout(location = 5) in vec4 vSpotLightClipPos;
 layout(location = 0) out vec4 outColor;
 
 layout(set = 0, binding = 0) uniform SceneData {
@@ -13,6 +15,10 @@ layout(set = 0, binding = 0) uniform SceneData {
     vec4 dirLightColor;
     ivec4 pointLightCountPacked;
     ivec4 spotLightCountPacked;
+    mat4 lightViewProj;
+    vec4 shadowParams;
+    mat4 spotLightViewProj;
+    vec4 spotShadowParams;
 } scene;
 
 struct PointLight {
@@ -45,6 +51,8 @@ layout(set = 1, binding = 0) uniform ObjectData {
 layout(set = 2, binding = 0) uniform sampler2D albedoTex;
 layout(set = 2, binding = 1) uniform sampler2D specularTex;
 layout(set = 2, binding = 2) uniform sampler2D emissiveTex;
+layout(set = 3, binding = 0) uniform sampler2DShadow shadowMap;
+layout(set = 3, binding = 1) uniform sampler2DShadow spotShadowMap;
 
 layout(location = 3) in vec2 vTexCoord;
 
@@ -66,6 +74,38 @@ vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
     float specFactor = (NdotL > 0.0) ? pow(NdotH, shininess) : 0.0;
     vec3 specular = specColor * specFactor * specMask;   // ← маска
     return (diffuse + specular) * lightColor;
+}
+
+float shadowVisibility(vec4 lightClipPos) {
+    if (lightClipPos.w <= 0.0) {
+        return 1.0;
+    }
+
+    vec3 lightNdc = lightClipPos.xyz / lightClipPos.w;
+    if (any(lessThan(lightNdc, vec3(-1.0, -1.0, 0.0))) ||
+        any(greaterThan(lightNdc, vec3(1.0, 1.0, 1.0)))) {
+        return 1.0;
+    }
+
+    // The shadow projection flips Y, matching Vulkan's positive-height viewport.
+    vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
+    return texture(shadowMap, vec3(shadowUV, lightNdc.z - scene.shadowParams.x));
+}
+
+float spotShadowVisibility(vec4 lightClipPos) {
+    if (lightClipPos.w <= 0.0) {
+        return 1.0;
+    }
+
+    vec3 lightNdc = lightClipPos.xyz / lightClipPos.w;
+    if (any(lessThan(lightNdc, vec3(-1.0, -1.0, 0.0))) ||
+        any(greaterThan(lightNdc, vec3(1.0, 1.0, 1.0)))) {
+        return 1.0;
+    }
+
+    vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
+    return texture(spotShadowMap,
+                   vec3(shadowUV, lightNdc.z - scene.spotShadowParams.x));
 }
 
 vec3 sampleAlbedo(vec2 uv) {
@@ -95,8 +135,9 @@ void main() {
 
     vec3 L = normalize(-scene.dirLightDir.xyz);
     vec3 lightColor = scene.dirLightColor.rgb * scene.dirLightColor.a;
-    color += blinnPhong(N, V, L, lightColor, texColor,
-                        obj.specColor.rgb, obj.specColor.a, specMask);
+    float visibility = shadowVisibility(vLightClipPos);
+    color += visibility * blinnPhong(N, V, L, lightColor, texColor,
+                                     obj.specColor.rgb, obj.specColor.a, specMask);
 
     int pointCount = scene.pointLightCountPacked.x;
     for (int i = 0; i < pointCount; ++i) {
@@ -145,11 +186,12 @@ void main() {
         float atten = 1.0 / max(c + l * dist + q * dist * dist, 1e-4);
 
         vec3 radiance = spotCol * spotInt * atten * spotFactor;
-        color += blinnPhong(N, V, L, radiance,
-                            texColor,
-                            obj.specColor.rgb,
-                            obj.specColor.a,
-                            specMask);
+        float visibility = (i == 0) ? spotShadowVisibility(vSpotLightClipPos) : 1.0;
+        color += visibility * blinnPhong(N, V, L, radiance,
+                                         texColor,
+                                         obj.specColor.rgb,
+                                         obj.specColor.a,
+                                         specMask);
     }
     color += emissive;
     if (pc.uvDebugMode == 1) {

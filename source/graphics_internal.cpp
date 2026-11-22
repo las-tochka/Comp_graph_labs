@@ -76,6 +76,170 @@ VkFormat selectDepthFormat(VkPhysicalDevice physical_device) {
 	return VK_FORMAT_UNDEFINED;
 }
 
+VkFormat selectShadowDepthFormat(VkPhysicalDevice physical_device) {
+	const VkFormatFeatureFlags required_features =
+		VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT |
+		VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
+	const VkFormat candidates[] = {
+		VK_FORMAT_D24_UNORM_S8_UINT,
+		VK_FORMAT_D32_SFLOAT_S8_UINT,
+	};
+
+	for (VkFormat format : candidates) {
+		VkFormatProperties properties{};
+		vkGetPhysicalDeviceFormatProperties(physical_device, format, &properties);
+		if ((properties.optimalTilingFeatures & required_features) == required_features) {
+			return format;
+		}
+	}
+
+	return VK_FORMAT_UNDEFINED;
+}
+
+void destroyShadowMapResources() {
+	if (context.shadow_sampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, context.shadow_sampler, nullptr);
+		context.shadow_sampler = VK_NULL_HANDLE;
+	}
+	if (context.shadow_depth_image_view != VK_NULL_HANDLE) {
+		vkDestroyImageView(context.device, context.shadow_depth_image_view, nullptr);
+		context.shadow_depth_image_view = VK_NULL_HANDLE;
+	}
+	if (context.spot_shadow_depth_image_view != VK_NULL_HANDLE) {
+		vkDestroyImageView(context.device, context.spot_shadow_depth_image_view, nullptr);
+		context.spot_shadow_depth_image_view = VK_NULL_HANDLE;
+	}
+	if (context.shadow_depth_image != VK_NULL_HANDLE) {
+		if (context.shadow_depth_allocation != nullptr) {
+			vmaDestroyImage(context.allocator, context.shadow_depth_image,
+							context.shadow_depth_allocation);
+		} else {
+			vkDestroyImage(context.device, context.shadow_depth_image, nullptr);
+		}
+		context.shadow_depth_image = VK_NULL_HANDLE;
+		context.shadow_depth_allocation = nullptr;
+	} else if (context.shadow_depth_allocation != nullptr) {
+		vmaFreeMemory(context.allocator, context.shadow_depth_allocation);
+		context.shadow_depth_allocation = nullptr;
+	}
+	if (context.spot_shadow_depth_image != VK_NULL_HANDLE) {
+		if (context.spot_shadow_depth_allocation != nullptr) {
+			vmaDestroyImage(context.allocator, context.spot_shadow_depth_image,
+							context.spot_shadow_depth_allocation);
+		} else {
+			vkDestroyImage(context.device, context.spot_shadow_depth_image, nullptr);
+		}
+		context.spot_shadow_depth_image = VK_NULL_HANDLE;
+		context.spot_shadow_depth_allocation = nullptr;
+	} else if (context.spot_shadow_depth_allocation != nullptr) {
+		vmaFreeMemory(context.allocator, context.spot_shadow_depth_allocation);
+		context.spot_shadow_depth_allocation = nullptr;
+	}
+	context.shadow_depth_format = VK_FORMAT_UNDEFINED;
+	context.shadow_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	context.spot_shadow_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+}
+
+bool createShadowMapResources() {
+	context.shadow_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	context.spot_shadow_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;
+	context.shadow_depth_format = selectShadowDepthFormat(context.physical_device);
+	if (context.shadow_depth_format == VK_FORMAT_UNDEFINED) {
+		std::cerr << "No supported depth/stencil attachment and sampled image format found for shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	const VkImageCreateInfo shadow_image = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO,
+		.imageType = VK_IMAGE_TYPE_2D,
+		.format = context.shadow_depth_format,
+		.extent = { context.shadow_extent.width, context.shadow_extent.height, 1 },
+		.mipLevels = 1,
+		.arrayLayers = 1,
+		.samples = VK_SAMPLE_COUNT_1_BIT,
+		.tiling = VK_IMAGE_TILING_OPTIMAL,
+		.usage = VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+		.sharingMode = VK_SHARING_MODE_EXCLUSIVE,
+		.initialLayout = VK_IMAGE_LAYOUT_UNDEFINED,
+	};
+
+	const VmaAllocationCreateInfo shadow_image_allocation = {
+		.usage = VMA_MEMORY_USAGE_AUTO,
+	};
+
+	if (vmaCreateImage(context.allocator, &shadow_image, &shadow_image_allocation,
+					   &context.shadow_depth_image, &context.shadow_depth_allocation,
+					   nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate and create Vulkan image for shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	const VkImageViewCreateInfo shadow_image_view = {
+		.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+		.image = context.shadow_depth_image,
+		.viewType = VK_IMAGE_VIEW_TYPE_2D,
+		.format = context.shadow_depth_format,
+		.subresourceRange = {
+			.aspectMask = VK_IMAGE_ASPECT_DEPTH_BIT,
+			.baseMipLevel = 0,
+			.levelCount = 1,
+			.baseArrayLayer = 0,
+			.layerCount = 1,
+		},
+	};
+
+	if (vkCreateImageView(context.device, &shadow_image_view, nullptr,
+						  &context.shadow_depth_image_view) != VK_SUCCESS) {
+		std::cerr << "Failed to create Vulkan image view for shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	const VkImageCreateInfo spot_shadow_image = shadow_image;
+	if (vmaCreateImage(context.allocator, &spot_shadow_image, &shadow_image_allocation,
+					   &context.spot_shadow_depth_image,
+					   &context.spot_shadow_depth_allocation, nullptr) != VK_SUCCESS) {
+		std::cerr << "Failed to allocate and create Vulkan image for spotlight shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	VkImageViewCreateInfo spot_shadow_image_view = shadow_image_view;
+	spot_shadow_image_view.image = context.spot_shadow_depth_image;
+	if (vkCreateImageView(context.device, &spot_shadow_image_view, nullptr,
+						  &context.spot_shadow_depth_image_view) != VK_SUCCESS) {
+		std::cerr << "Failed to create Vulkan image view for spotlight shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	const VkSamplerCreateInfo shadow_sampler = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_NEAREST,
+		.minFilter = VK_FILTER_NEAREST,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.compareEnable = VK_TRUE,
+		.compareOp = VK_COMPARE_OP_LESS,
+		.minLod = 0.0f,
+		.maxLod = 0.0f,
+		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+	};
+
+	if (vkCreateSampler(context.device, &shadow_sampler, nullptr,
+						&context.shadow_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create comparison sampler for shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	return true;
+}
+
 bool initializeImGUI() {
 	const VkDescriptorPoolSize descriptor_pool_sizes[] = {
 		{
@@ -389,9 +553,15 @@ Context context;
 bool initialize(GLFWwindow* const window) {
 	vkb::InstanceBuilder ib;
 
-	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 1, 0))
+	auto ibr = ib.require_api_version(VK_MAKE_VERSION(1, 3, 0))
 				 .request_validation_layers()
 				 .build();
+
+	if (!ibr) {
+		std::cerr << "Failed to create Vulkan 1.3 instance: "
+				  << ibr.error().message() << '\n';
+		return false;
+	}
 
 	auto vkb_instance = ibr.value();
 	vk_instance = vkb_instance.instance;
@@ -406,11 +576,18 @@ bool initialize(GLFWwindow* const window) {
 
 	vkb::PhysicalDeviceSelector pds(vkb_instance, vk_surface);
 
-	auto pds_result = pds.prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
+	VkPhysicalDeviceVulkan13Features required_features_13{};
+	required_features_13.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_3_FEATURES;
+	required_features_13.dynamicRendering = VK_TRUE;
+
+	auto pds_result = pds.set_minimum_version(1, 3)
+						 .set_required_features_13(required_features_13)
+						 .prefer_gpu_device_type(vkb::PreferredDeviceType::discrete)
 						 .require_present()
 						 .select();
 	if (!pds_result) {
-		std::cerr << pds_result.error().message() << '\n';
+		std::cerr << "No suitable Vulkan 1.3 physical device with dynamic rendering and presentation support: "
+				  << pds_result.error().message() << '\n';
 		return false;
 	}
 
@@ -692,6 +869,10 @@ bool initialize(GLFWwindow* const window) {
 		return false;
 	}
 
+	if (!createShadowMapResources()) {
+		return false;
+	}
+
 	return true;
 }
 
@@ -727,6 +908,8 @@ void shutdown() {
 
 	vkDestroyImageView(context.device, vk_image_view_depth_buffer, nullptr);
 	vmaDestroyImage(context.allocator, vk_image_depth_buffer, vma_allocation_depth_buffer);
+
+	destroyShadowMapResources();
 
 	for (size_t i = 0, n = vk_swapchain_images.size(); i < n; ++i) {
 		vkDestroyImageView(context.device, vk_swapchain_image_views[i], nullptr);
