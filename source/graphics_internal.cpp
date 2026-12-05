@@ -101,6 +101,10 @@ void destroyShadowMapResources() {
 		vkDestroySampler(context.device, context.shadow_sampler, nullptr);
 		context.shadow_sampler = VK_NULL_HANDLE;
 	}
+	if (context.shadow_raw_sampler != VK_NULL_HANDLE) {
+		vkDestroySampler(context.device, context.shadow_raw_sampler, nullptr);
+		context.shadow_raw_sampler = VK_NULL_HANDLE;
+	}
 	if (context.shadow_depth_image_view != VK_NULL_HANDLE) {
 		vkDestroyImageView(context.device, context.shadow_depth_image_view, nullptr);
 		context.shadow_depth_image_view = VK_NULL_HANDLE;
@@ -233,6 +237,27 @@ bool createShadowMapResources() {
 	if (vkCreateSampler(context.device, &shadow_sampler, nullptr,
 						&context.shadow_sampler) != VK_SUCCESS) {
 		std::cerr << "Failed to create comparison sampler for shadow map\n";
+		destroyShadowMapResources();
+		return false;
+	}
+
+	const VkSamplerCreateInfo shadow_raw_sampler = {
+		.sType = VK_STRUCTURE_TYPE_SAMPLER_CREATE_INFO,
+		.magFilter = VK_FILTER_NEAREST,
+		.minFilter = VK_FILTER_NEAREST,
+		.mipmapMode = VK_SAMPLER_MIPMAP_MODE_NEAREST,
+		.addressModeU = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeV = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.addressModeW = VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_BORDER,
+		.compareEnable = VK_FALSE,               // <-- ключевое отличие
+		.minLod = 0.0f,
+		.maxLod = 0.0f,
+		.borderColor = VK_BORDER_COLOR_FLOAT_OPAQUE_WHITE,
+	};
+
+	if (vkCreateSampler(context.device, &shadow_raw_sampler, nullptr,
+						&context.shadow_raw_sampler) != VK_SUCCESS) {
+		std::cerr << "Failed to create raw sampler for shadow map\n";
 		destroyShadowMapResources();
 		return false;
 	}

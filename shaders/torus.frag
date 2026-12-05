@@ -53,7 +53,8 @@ layout(set = 2, binding = 1) uniform sampler2D specularTex;
 layout(set = 2, binding = 2) uniform sampler2D emissiveTex;
 layout(set = 3, binding = 0) uniform sampler2DShadow shadowMap;
 layout(set = 3, binding = 1) uniform sampler2DShadow spotShadowMap;
-
+layout(set = 3, binding = 2) uniform sampler2D shadowMapRaw;
+layout(set = 3, binding = 3) uniform sampler2D spotShadowMapRaw;
 layout(location = 3) in vec2 vTexCoord;
 
 layout(push_constant) uniform PushConstants {
@@ -75,11 +76,8 @@ vec3 blinnPhong(vec3 N, vec3 V, vec3 L, vec3 lightColor,
     vec3 specular = specColor * specFactor * specMask;   // ← маска
     return (diffuse + specular) * lightColor;
 }
-
 float shadowVisibility(vec4 lightClipPos) {
-    if (lightClipPos.w <= 0.0) {
-        return 1.0;
-    }
+    if (lightClipPos.w <= 0.0) return 1.0;
 
     vec3 lightNdc = lightClipPos.xyz / lightClipPos.w;
     if (any(lessThan(lightNdc, vec3(-1.0, -1.0, 0.0))) ||
@@ -87,15 +85,24 @@ float shadowVisibility(vec4 lightClipPos) {
         return 1.0;
     }
 
-    // The shadow projection flips Y, matching Vulkan's positive-height viewport.
     vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
-    return texture(shadowMap, vec3(shadowUV, lightNdc.z - scene.shadowParams.x));
+    float refZ = lightNdc.z - scene.shadowParams.x;
+
+    float shadow = texture(shadowMap, vec3(shadowUV, refZ));
+    if (shadow >= 0.999) return 1.0;
+
+    float occluderZ = texture(shadowMapRaw, shadowUV).r;
+
+    // Фрагмент дальше окклюдера → refZ > occluderZ → dist > 0
+    float dist = max(refZ - occluderZ, 0.0);
+
+    float radius = scene.shadowParams.y;
+    float fade = (radius > 0.0) ? clamp(dist / radius, 0.0, 1.0) : 0.0;
+    return mix(shadow, 1.0, fade);
 }
 
 float spotShadowVisibility(vec4 lightClipPos) {
-    if (lightClipPos.w <= 0.0) {
-        return 1.0;
-    }
+    if (lightClipPos.w <= 0.0) return 1.0;
 
     vec3 lightNdc = lightClipPos.xyz / lightClipPos.w;
     if (any(lessThan(lightNdc, vec3(-1.0, -1.0, 0.0))) ||
@@ -104,8 +111,17 @@ float spotShadowVisibility(vec4 lightClipPos) {
     }
 
     vec2 shadowUV = lightNdc.xy * 0.5 + 0.5;
-    return texture(spotShadowMap,
-                   vec3(shadowUV, lightNdc.z - scene.spotShadowParams.x));
+    float refZ = lightNdc.z - scene.spotShadowParams.x;
+
+    float shadow = texture(spotShadowMap, vec3(shadowUV, refZ));
+    if (shadow >= 0.999) return 1.0;
+
+    float occluderZ = texture(spotShadowMapRaw, shadowUV).r;
+    float dist = max(occluderZ - refZ, 0.0);
+
+    float radius = scene.spotShadowParams.y;
+    float fade = (radius > 0.0) ? clamp(dist / radius, 0.0, 1.0) : 0.0;
+    return mix(shadow, 1.0, fade);
 }
 
 vec3 sampleAlbedo(vec2 uv) {

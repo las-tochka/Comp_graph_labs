@@ -28,6 +28,7 @@ struct Context {
 	VmaAllocation shadow_depth_allocation = nullptr;
 	VkImageView shadow_depth_image_view = VK_NULL_HANDLE;
 	VkSampler shadow_sampler = VK_NULL_HANDLE;
+	VkSampler shadow_raw_sampler = VK_NULL_HANDLE;
 	VkFormat shadow_depth_format = VK_FORMAT_UNDEFINED;
 	VkExtent2D shadow_extent = { 1024, 1024 };
 	VkImageLayout shadow_image_layout = VK_IMAGE_LAYOUT_UNDEFINED;

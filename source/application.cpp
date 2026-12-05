@@ -205,6 +205,8 @@ float dir_light_intensity    = 1.0f;
 float shadow_ortho_size = 12.0f;
 float shadow_depth_bias = 0.001f;
 float spot_shadow_depth_bias = 0.001f;
+float shadow_fade_radius = 0.2f;
+float spot_shadow_fade_radius = 0.02f;
 
 float ambient_color[3]     = {0.1f, 0.1f, 0.12f};
 float ambient_intensity    = 1.0f;
@@ -1258,19 +1260,19 @@ void destroyShadowMapDescriptors() {
         shadow_map_descriptor_set_layout = VK_NULL_HANDLE;
     }
 }
-
 bool createShadowMapDescriptors() {
     auto& ctx = graphics::internal::context;
     if (ctx.shadow_depth_image_view == VK_NULL_HANDLE ||
         ctx.spot_shadow_depth_image_view == VK_NULL_HANDLE ||
-        ctx.shadow_sampler == VK_NULL_HANDLE) {
-        std::cerr << "Shadow map image view or comparison sampler is unavailable\n";
+        ctx.shadow_sampler == VK_NULL_HANDLE ||
+        ctx.shadow_raw_sampler == VK_NULL_HANDLE) {
+        std::cerr << "Shadow map image view or sampler is unavailable\n";
         destroyShadowMapDescriptors();
         return false;
     }
 
-    VkDescriptorSetLayoutBinding bindings[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    VkDescriptorSetLayoutBinding bindings[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
         bindings[i].binding = i;
         bindings[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         bindings[i].descriptorCount = 1;
@@ -1278,7 +1280,7 @@ bool createShadowMapDescriptors() {
     }
 
     VkDescriptorSetLayoutCreateInfo layoutInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
-    layoutInfo.bindingCount = 2;
+    layoutInfo.bindingCount = 4;
     layoutInfo.pBindings = bindings;
     if (vkCreateDescriptorSetLayout(ctx.device, &layoutInfo, nullptr,
                                     &shadow_map_descriptor_set_layout) != VK_SUCCESS) {
@@ -1289,7 +1291,7 @@ bool createShadowMapDescriptors() {
 
     VkDescriptorPoolSize poolSize{};
     poolSize.type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
-    poolSize.descriptorCount = 2;
+    poolSize.descriptorCount = 4;
 
     VkDescriptorPoolCreateInfo poolInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
     poolInfo.maxSets = 1;
@@ -1313,17 +1315,25 @@ bool createShadowMapDescriptors() {
         return false;
     }
 
-    VkDescriptorImageInfo imageInfos[2]{};
+    // binding 0: сравнение глубины для солнечной карты
+    // binding 1: сравнение глубины для карты прожектора
+    // binding 2: «сырая» глубина солнечной карты (для затухания тени)
+    // binding 3: «сырая» глубина карты прожектора (для затухания тени)
+    VkDescriptorImageInfo imageInfos[4]{};
     imageInfos[0].sampler = ctx.shadow_sampler;
     imageInfos[0].imageView = ctx.shadow_depth_image_view;
     imageInfos[1].sampler = ctx.shadow_sampler;
     imageInfos[1].imageView = ctx.spot_shadow_depth_image_view;
+    imageInfos[2].sampler = ctx.shadow_raw_sampler;
+    imageInfos[2].imageView = ctx.shadow_depth_image_view;
+    imageInfos[3].sampler = ctx.shadow_raw_sampler;
+    imageInfos[3].imageView = ctx.spot_shadow_depth_image_view;
     for (auto& imageInfo : imageInfos) {
         imageInfo.imageLayout = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
     }
 
-    VkWriteDescriptorSet writes[2]{};
-    for (uint32_t i = 0; i < 2; ++i) {
+    VkWriteDescriptorSet writes[4]{};
+    for (uint32_t i = 0; i < 4; ++i) {
         writes[i] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
         writes[i].dstSet = shadow_map_descriptor_set;
         writes[i].dstBinding = i;
@@ -1331,7 +1341,7 @@ bool createShadowMapDescriptors() {
         writes[i].descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
         writes[i].pImageInfo = &imageInfos[i];
     }
-    vkUpdateDescriptorSets(ctx.device, 2, writes, 0, nullptr);
+    vkUpdateDescriptorSets(ctx.device, 4, writes, 0, nullptr);
     return true;
 }
 
@@ -1907,7 +1917,7 @@ void update(double time) {
     ImGui::Begin("Torus controls");
     ImGui::Separator();
     ImGui::Text("Position");
-    ImGui::SliderFloat3("XYZ##position", position, -3.0f, 3.0f);
+    ImGui::SliderFloat3("XYZ##position", position, -3.0f, 100.0f);
     ImGui::Text("Rotation (degrees)");
     ImGui::SliderFloat3("XYZ##rotation", rotation, -180.0f, 180.0f);
     ImGui::Text("Scale");
@@ -2139,6 +2149,8 @@ void update(double time) {
         ImGui::SliderFloat("Shadow coverage", &shadow_ortho_size, 2.0f, 20.0f, "%.1f");
         ImGui::SliderFloat("Shadow depth bias", &shadow_depth_bias, 0.0f, 0.01f, "%.5f");
         ImGui::SliderFloat("Spotlight depth bias", &spot_shadow_depth_bias, 0.0f, 0.01f, "%.5f");
+        ImGui::SliderFloat("Shadow fade radius", &shadow_fade_radius, 0.0f, 0.2f);
+        ImGui::SliderFloat("Spotlight fade radius", &spot_shadow_fade_radius, 0.0f, 2.0f);
     }
 
     if (ImGui::CollapsingHeader("Material", ImGuiTreeNodeFlags_DefaultOpen)) {
@@ -2279,8 +2291,10 @@ void render(const graphics::internal::FrameData& fd) {
     scene.spotLightCountPacked[3] = 0;
     std::copy(lightViewProj.begin(), lightViewProj.end(), scene.lightViewProj);
     scene.shadowParams[0] = shadow_depth_bias;
+    scene.shadowParams[1] = shadow_fade_radius;
     std::copy(spotLightViewProj.begin(), spotLightViewProj.end(), scene.spotLightViewProj);
     scene.spotShadowParams[0] = spot_shadow_depth_bias;
+    scene.spotShadowParams[1] = spot_shadow_fade_radius;
     auto makeNormalMatrix = [](const Mat4& m) {
         float a = m[0], b = m[4], c = m[8];
         float d = m[1], e = m[5], f = m[9];
